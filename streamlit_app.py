@@ -1,7 +1,3 @@
-import os
-import tempfile
-from pathlib import Path
-
 import streamlit as st
 from PIL import Image
 
@@ -126,7 +122,7 @@ with tab_browse:
                 cols = st.columns(3)
                 for i, (image_path, caption) in enumerate(items):
                     with cols[i % 3]:
-                        if Path(image_path).exists():
+                        if image_path:
                             st.image(image_path, use_container_width=True)
                         st.caption(caption)
 
@@ -151,7 +147,7 @@ with tab_stylist:
                 cols = st.columns(3)
                 for i, (image_path, caption) in enumerate(cards):
                     with cols[i % 3]:
-                        if Path(image_path).exists():
+                        if image_path:
                             st.image(image_path, use_container_width=True)
                         st.caption(caption)
 
