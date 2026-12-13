@@ -67,12 +67,8 @@ _blip_processor = None
 def get_clip():
     global _clip_model, _clip_processor
     if _clip_model is None or _clip_processor is None:
-        _clip_model = CLIPModel.from_pretrained(
-            "openai/clip-vit-base-patch32"
-        ).to(DEVICE)
-        _clip_processor = CLIPProcessor.from_pretrained(
-            "openai/clip-vit-base-patch32"
-        )
+        _clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(DEVICE)
+        _clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
         _clip_model.eval()
     return _clip_model, _clip_processor
 
@@ -91,7 +87,6 @@ def get_blip():
 
 
 def _normalise_features(features):
-    # Handle Transformers versions that return a model-output object.
     if not torch.is_tensor(features):
         if getattr(features, "pooler_output", None) is not None:
             features = features.pooler_output
@@ -110,16 +105,11 @@ def embed_image(pil_img: Image.Image) -> np.ndarray:
     model, processor = get_clip()
     inputs = processor(images=pil_img.convert("RGB"), return_tensors="pt").to(DEVICE)
     with torch.no_grad():
-        # Use the vision encoder and projection directly for compatibility
-        # with Transformers versions that return a model-output object.
-        vision_output = model.vision_model(
-            pixel_values=inputs["pixel_values"]
-        )
-        pooled = getattr(vision_output, "pooler_output", None)
+        output = model.vision_model(pixel_values=inputs["pixel_values"])
+        pooled = getattr(output, "pooler_output", None)
         if pooled is None:
-            pooled = vision_output.last_hidden_state[:, 0, :]
-        features = model.visual_projection(pooled)
-        features = _normalise_features(features)
+            pooled = output.last_hidden_state[:, 0, :]
+        features = _normalise_features(model.visual_projection(pooled))
     return features.cpu().numpy().astype("float32")
 
 
@@ -127,22 +117,19 @@ def embed_text(texts: Union[str, List[str]]) -> np.ndarray:
     model, processor = get_clip()
     if isinstance(texts, str):
         texts = [texts]
-    inputs = processor(
-        text=texts, return_tensors="pt", padding=True, truncation=True
-    ).to(DEVICE)
+    inputs = processor(text=texts, return_tensors="pt", padding=True, truncation=True).to(DEVICE)
     with torch.no_grad():
-        text_output = model.text_model(
+        output = model.text_model(
             input_ids=inputs["input_ids"],
             attention_mask=inputs.get("attention_mask")
         )
-        pooled = getattr(text_output, "pooler_output", None)
+        pooled = getattr(output, "pooler_output", None)
         if pooled is None:
-            pooled = text_output.last_hidden_state[
-                torch.arange(text_output.last_hidden_state.shape[0], device=DEVICE),
+            pooled = output.last_hidden_state[
+                torch.arange(output.last_hidden_state.shape[0], device=DEVICE),
                 inputs["attention_mask"].sum(dim=-1) - 1
             ]
-        features = model.text_projection(pooled)
-        features = _normalise_features(features)
+        features = _normalise_features(model.text_projection(pooled))
     return features.cpu().numpy().astype("float32")
 
 
@@ -150,7 +137,6 @@ def classify_category(pil_img: Image.Image) -> str:
     image_vector = embed_image(pil_img)
     text_vectors = embed_text(CATEGORY_PROMPTS)
     similarities = (image_vector @ text_vectors.T).reshape(-1)
-
     scores = {}
     offset = 0
     for category in CATEGORIES:
@@ -185,44 +171,29 @@ def hex_to_color_name(hex_color: str) -> str:
         r, g, b = (int(value[i:i + 2], 16) for i in (0, 2, 4))
     except Exception:
         return "Unknown"
-
     high, low = max(r, g, b), min(r, g, b)
-    if high < 45:
-        return "Black"
-    if low > 220:
-        return "White"
+    if high < 45: return "Black"
+    if low > 220: return "White"
     if high - low < 22:
-        if high < 115:
-            return "Charcoal"
-        if high < 190:
-            return "Grey"
+        if high < 115: return "Charcoal"
+        if high < 190: return "Grey"
         return "Off-white"
     if r > 175 and g > 125 and b < 115 and r - b > 55:
         return "Beige" if r - g < 55 else "Camel"
-    if r > 150 and g < 100 and b < 110:
-        return "Red"
-    if r > 145 and b > 125 and g < 135:
-        return "Pink"
-    if r > 130 and g > 90 and b < 85 and r > g:
-        return "Brown"
-    if g > r * 1.12 and g > b * 1.08:
-        return "Green"
-    if b > r * 1.12 and b > g * 1.04:
-        return "Blue"
-    if r > 140 and g > 105 and b < 100:
-        return "Orange"
-    if r > 140 and b > 110 and g < 125:
-        return "Purple"
-    if r > 125 and g > 105 and b > 75 and abs(r - g) < 55:
-        return "Khaki"
+    if r > 150 and g < 100 and b < 110: return "Red"
+    if r > 145 and b > 125 and g < 135: return "Pink"
+    if r > 130 and g > 90 and b < 85 and r > g: return "Brown"
+    if g > r * 1.12 and g > b * 1.08: return "Green"
+    if b > r * 1.12 and b > g * 1.04: return "Blue"
+    if r > 140 and g > 105 and b < 100: return "Orange"
+    if r > 140 and b > 110 and g < 125: return "Purple"
+    if r > 125 and g > 105 and b > 75 and abs(r - g) < 55: return "Khaki"
     return "Mixed"
 
 
 def get_item_color_names(item: Dict[str, Any]) -> List[str]:
     saved = item.get("color_names")
-    if saved:
-        return saved
-    return [hex_to_color_name(c) for c in item.get("colors", [])]
+    return saved if saved else [hex_to_color_name(c) for c in item.get("colors", [])]
 
 
 def image_to_caption(pil_img: Image.Image) -> str:
@@ -250,43 +221,28 @@ def normalize_category(value: str) -> str:
     return aliases.get(value, value)
 
 
-def _occasion_item_score(item: Dict[str, Any], occasion: str,
-                         preferred_colors: str = "") -> float:
+def _occasion_item_score(item: Dict[str, Any], occasion: str, preferred_colors: str = "") -> float:
     text = " ".join([
-        str(item.get("filename", "")),
-        str(item.get("caption", "")),
+        str(item.get("filename", "")), str(item.get("caption", "")),
         str(item.get("category", ""))
     ]).lower()
     occ = (occasion or "everyday").lower()
     score = 0.0
-
     formal = ("interview", "office", "work", "meeting", "business", "formal", "presentation")
     casual = ("university", "college", "campus", "class", "lecture", "school", "everyday")
     party = ("party", "date", "dinner", "wedding", "celebration", "event")
     sport = ("gym", "workout", "sport", "running", "hiking")
-
     if any(term in occ for term in formal):
-        if any(w in text for w in ("blazer", "shirt", "trouser", "formal", "suit", "loafer", "heel", "coat")):
-            score += 5
-        if any(w in text for w in ("sneaker", "hoodie", "jogger", "shorts", "flip flop")):
-            score -= 3
+        if any(w in text for w in ("blazer", "shirt", "trouser", "formal", "suit", "loafer", "heel", "coat")): score += 5
+        if any(w in text for w in ("sneaker", "hoodie", "jogger", "shorts", "flip flop")): score -= 3
     elif any(term in occ for term in casual):
-        if any(w in text for w in ("jeans", "sneaker", "t-shirt", "tee", "hoodie", "backpack", "flat", "casual")):
-            score += 5
-        if any(w in text for w in ("suit", "tuxedo", "stiletto", "formal gown")):
-            score -= 3
+        if any(w in text for w in ("jeans", "sneaker", "t-shirt", "tee", "hoodie", "backpack", "flat", "casual")): score += 5
+        if any(w in text for w in ("suit", "tuxedo", "stiletto", "formal gown")): score -= 3
     elif any(term in occ for term in party):
-        if any(w in text for w in ("dress", "heel", "jacket", "skirt", "elegant", "party")):
-            score += 4
+        if any(w in text for w in ("dress", "heel", "jacket", "skirt", "elegant", "party")): score += 4
     elif any(term in occ for term in sport):
-        if any(w in text for w in ("athletic", "running", "sneaker", "legging", "shorts")):
-            score += 5
-
-    wanted = [
-        x.strip().lower()
-        for x in (preferred_colors or "").replace("/", ",").split(",")
-        if x.strip()
-    ]
+        if any(w in text for w in ("athletic", "running", "sneaker", "legging", "shorts")): score += 5
+    wanted = [x.strip().lower() for x in (preferred_colors or "").replace("/", ",").split(",") if x.strip()]
     item_colors = [x.lower() for x in get_item_color_names(item)]
     for color in wanted:
         if any(color in detected or detected in color for detected in item_colors):
@@ -294,108 +250,51 @@ def _occasion_item_score(item: Dict[str, Any], occasion: str,
     return score
 
 
-def make_three_outfits(items: List[Dict[str, Any]], occasion: str,
-                       preferred_colors: str = ""):
+def make_three_outfits(items: List[Dict[str, Any]], occasion: str, preferred_colors: str = ""):
     tops, bottoms, third_items = [], [], []
-
     for item in items:
         category = normalize_category(item.get("category"))
-        if category == "tops":
-            tops.append(item)
-        elif category == "bottoms":
-            bottoms.append(item)
-        elif category in ("shoes", "outerwear", "bag", "accessories"):
-            third_items.append(item)
-
+        if category == "tops": tops.append(item)
+        elif category == "bottoms": bottoms.append(item)
+        elif category in ("shoes", "outerwear", "bag", "accessories"): third_items.append(item)
     if not tops or not bottoms or not third_items:
         missing = []
-        if not tops:
-            missing.append("tops")
-        if not bottoms:
-            missing.append("bottoms")
-        if not third_items:
-            missing.append("shoes, outerwear, bags or accessories")
-        return [], (
-            "I couldn't find all required clothing categories. Missing: "
-            + ", ".join(missing)
-            + ". Please check the category labels in your wardrobe."
-        )
-
+        if not tops: missing.append("tops")
+        if not bottoms: missing.append("bottoms")
+        if not third_items: missing.append("shoes, outerwear, bags or accessories")
+        return [], "I couldn't find all required clothing categories. Missing: " + ", ".join(missing) + ". Please correct the category labels in My wardrobe."
     candidates = []
     for top in tops:
         for bottom in bottoms:
             for third in third_items:
                 ids = (top.get("id"), bottom.get("id"), third.get("id"))
-                if None in ids or len(set(ids)) != 3:
-                    continue
+                if None in ids or len(set(ids)) != 3: continue
                 trio = (top, bottom, third)
-                score = sum(
-                    _occasion_item_score(x, occasion, preferred_colors)
-                    for x in trio
-                )
-                candidates.append({
-                    "items": trio,
-                    "ids": frozenset(ids),
-                    "score": score
-                })
-
+                score = sum(_occasion_item_score(x, occasion, preferred_colors) for x in trio)
+                candidates.append({"items": trio, "ids": frozenset(ids), "score": score})
     if not candidates:
         return [], "I couldn't form outfits. Please check your saved wardrobe items."
-
-    # Prefer outfits with unused items, but allow reuse if the closet is small.
     selected, used_ids, used_combinations = [], set(), set()
     for _ in range(3):
-        remaining = [
-            c for c in candidates if c["ids"] not in used_combinations
-        ]
-        if not remaining:
-            break
-        best = max(
-            remaining,
-            key=lambda c: (
-                c["score"] - 4 * len(c["ids"] & used_ids),
-                -len(c["ids"] & used_ids)
-            )
-        )
+        remaining = [c for c in candidates if c["ids"] not in used_combinations]
+        if not remaining: break
+        best = max(remaining, key=lambda c: (c["score"] - 4 * len(c["ids"] & used_ids), -len(c["ids"] & used_ids)))
         selected.append(best["items"])
         used_ids.update(best["ids"])
         used_combinations.add(best["ids"])
-
-    if not selected:
-        return [], "Please add more clothing items to generate outfit combinations."
-
-    cards, lines = [], [
-        "## Your outfit recommendations",
-        f"Occasion: **{occasion or 'Everyday'}**",
-        ""
-    ]
+    cards, lines = [], ["## Your outfit recommendations", f"Occasion: **{occasion or 'Everyday'}**", ""]
     for number, trio in enumerate(selected, start=1):
         lines.append(f"### Outfit {number}")
         for role, item in zip(("Top", "Bottom", "Shoes / third piece"), trio):
             colors = ", ".join(get_item_color_names(item))
             category = normalize_category(item.get("category"))
-            lines.append(
-                f"- **{role}:** {item.get('filename', 'Wardrobe item')} "
-                f"({category}; colors: {colors})"
-            )
-            cards.append((
-                item["path"],
-                f"OUTFIT {number} · {role}\n"
-                f"{item.get('filename', '')}\n"
-                f"{item.get('caption', '')}\n"
-                f"Category: {category}\nColors: {colors}"
-            ))
+            lines.append(f"- **{role}:** {item.get('filename', 'Wardrobe item')} ({category}; colors: {colors})")
+            cards.append((item["path"], f"OUTFIT {number} · {role}\n{item.get('filename', '')}\n{item.get('caption', '')}\nCategory: {category}\nColors: {colors}"))
         lines.append("")
-
     if len(selected) < 3:
-        lines.append(
-            f"*Your closet currently supports {len(selected)} distinct combination(s). "
-            "Add more items for more variety.*"
-        )
+        lines.append(f"*Your closet currently supports {len(selected)} distinct combination(s). Add more items for more variety.*")
     else:
-        lines.append(
-            "Recommendations use your saved clothing, occasion and preferred colors."
-        )
+        lines.append("Recommendations use your saved clothing, occasion and preferred colors.")
     return cards, "\n".join(lines)
 
 
@@ -410,14 +309,9 @@ class ClosetDB:
 
     def _load(self):
         if self.meta_path.exists():
-            try:
-                self.items = json.loads(self.meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                self.items = []
-        else:
-            self.items = []
-
-        # Normalize legacy labels so category filters and outfit matching agree.
+            try: self.items = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            except Exception: self.items = []
+        else: self.items = []
         changed = False
         for item in self.items:
             old = item.get("category", "")
@@ -426,40 +320,40 @@ class ClosetDB:
                 item["category"] = new
                 changed = True
             if "color_names" not in item:
-                item["color_names"] = [
-                    hex_to_color_name(c) for c in item.get("colors", [])
-                ]
+                item["color_names"] = [hex_to_color_name(c) for c in item.get("colors", [])]
                 changed = True
-        if changed:
-            self._save_meta()
+        if changed: self._save_meta()
 
     def _save_meta(self):
-        self.meta_path.write_text(
-            json.dumps(self.items, indent=2), encoding="utf-8"
-        )
+        self.meta_path.write_text(json.dumps(self.items, indent=2), encoding="utf-8")
+
+    def update_category(self, item_id: int, category: str) -> bool:
+        category = normalize_category(category)
+        if category not in CATEGORIES:
+            raise ValueError("Invalid clothing category.")
+        for item in self.items:
+            if int(item.get("id", -1)) == int(item_id):
+                item["category"] = category
+                self._save_meta()
+                return True
+        return False
 
     def add_item(self, pil_img: Image.Image, original_name: str) -> Dict[str, Any]:
         safe_name = Path(original_name or "item.jpg").name.replace(" ", "_")
         img_id = max([int(x.get("id", -1)) for x in self.items] + [-1]) + 1
         filename = f"{img_id:05d}_{safe_name}"
         img_path = self.root / filename
-
         pil_img = pil_img.convert("RGB")
         pil_img.save(img_path)
         colors = dominant_colors(pil_img, k=3)
         caption = image_to_caption(pil_img)
         category = classify_category(pil_img)
         vector = embed_image(pil_img)[0].tolist()
-
         row = {
-            "id": img_id,
-            "path": str(img_path),
-            "filename": filename,
-            "caption": caption,
-            "colors": colors,
+            "id": img_id, "path": str(img_path), "filename": filename,
+            "caption": caption, "colors": colors,
             "color_names": [hex_to_color_name(c) for c in colors],
-            "category": category,
-            "vec": vector
+            "category": category, "vec": vector
         }
         self.items.append(row)
         self._save_meta()
@@ -469,14 +363,12 @@ class ClosetDB:
         return list(self.items)
 
     def search_text(self, query: str, top_k: int = 6) -> List[Dict[str, Any]]:
-        if not self.items or not query.strip():
-            return []
+        if not self.items or not query.strip(): return []
         query_vector = embed_text(query)[0]
         scored = []
         for item in self.items:
             vector = item.get("vec")
-            if vector is None:
-                continue
+            if vector is None: continue
             score = float(np.dot(query_vector, np.asarray(vector, dtype="float32")))
             scored.append((score, item))
         scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -493,19 +385,11 @@ class ClosetDB:
         labels = model.fit_predict(matrix)
         clusters = []
         for cluster_id in range(k):
-            members = [
-                usable[i] for i, label in enumerate(labels)
-                if label == cluster_id
-            ]
-            clusters.append({
-                "cluster": cluster_id,
-                "count": len(members),
-                "items": [{
-                    "filename": x["filename"],
-                    "category": x["category"],
-                    "colors": x.get("colors", [])
-                } for x in members]
-            })
+            members = [usable[i] for i, label in enumerate(labels) if label == cluster_id]
+            clusters.append({"cluster": cluster_id, "count": len(members), "items": [
+                {"filename": x["filename"], "category": x["category"], "colors": x.get("colors", [])}
+                for x in members
+            ]})
         return {"clusters": clusters, "note": ""}
 
 
@@ -513,100 +397,68 @@ def ensure_db(user_id: str) -> ClosetDB:
     return ClosetDB(user_id=user_id, root="data")
 
 
+def set_item_category(user_id: str, item_id: int, category: str) -> bool:
+    return ensure_db(user_id).update_category(item_id, category)
+
+
 def ui_upload(user_id: str, upload_files):
-    if not user_id:
-        return "Please enter a user name/ID first.", []
-    if not upload_files:
-        return "No images uploaded.", []
+    if not user_id: return "Please enter a user name/ID first.", []
+    if not upload_files: return "No images uploaded.", []
     db = ensure_db(user_id)
     cards, errors = [], []
     for file in upload_files:
         try:
             file_path = getattr(file, "name", file)
-            with Image.open(file_path) as image_file:
-                pil_img = image_file.convert("RGB")
+            with Image.open(file_path) as image_file: pil_img = image_file.convert("RGB")
             row = db.add_item(pil_img, os.path.basename(str(file_path)))
             names = ", ".join(get_item_color_names(row))
-            caption = (
-                f"{row['filename']}\nDescription: {row['caption']}\n"
-                f"Category: {row['category']}\nDetected colors: {names}\n"
-                f"Color codes: {', '.join(row['colors'])}"
-            )
+            caption = f"{row['filename']}\nDescription: {row['caption']}\nCategory: {row['category']}\nDetected colors: {names}\nColor codes: {', '.join(row['colors'])}"
             cards.append((row["path"], caption))
         except Exception as exc:
             errors.append(f"{getattr(file, 'name', str(file))}: {exc}")
-
     message = f"Added {len(cards)} item(s) to closet '{user_id}'."
-    if errors:
-        message += "\n\nSome files could not be processed:\n" + "\n".join(errors[:5])
+    if errors: message += "\n\nSome files could not be processed:\n" + "\n".join(errors[:5])
     return message, cards
 
 
 def ui_browse(user_id: str, filter_cat: str, text_query: str):
-    if not user_id:
-        return []
+    if not user_id: return []
     db = ensure_db(user_id)
     items = db.search_text(text_query, top_k=24) if text_query else db.all_items()
     if filter_cat and filter_cat.lower() != "all":
         wanted = normalize_category(filter_cat)
-        items = [
-            item for item in items
-            if normalize_category(item.get("category")) == wanted
-        ]
+        items = [item for item in items if normalize_category(item.get("category")) == wanted]
     cards = []
     for item in items:
         names = ", ".join(get_item_color_names(item))
-        caption = (
-            f"{item.get('filename', '')}\n"
-            f"Description: {item.get('caption', '')}\n"
-            f"Category: {normalize_category(item.get('category'))}\n"
-            f"Detected colors: {names}\n"
-            f"Color codes: {', '.join(item.get('colors', []))}"
-        )
-        if item.get("path") and Path(item["path"]).exists():
-            cards.append((item["path"], caption))
+        caption = f"{item.get('filename', '')}\nDescription: {item.get('caption', '')}\nCategory: {normalize_category(item.get('category'))}\nDetected colors: {names}\nColor codes: {', '.join(item.get('colors', []))}"
+        if item.get("path") and Path(item["path"]).exists(): cards.append((item["path"], caption))
     return cards
 
 
-def ui_stylist(user_id: str, event_desc: str, weather: str, style_level: str,
-               pref_colors: str, retrieval_query: str):
-    if not user_id:
-        return "Please enter a user name/ID first.", []
-    db = ensure_db(user_id)
-    closet = db.all_items()
-    if not closet:
-        return "Your closet is empty. Upload items first.", []
-
-    occasion = " · ".join(
-        x for x in [event_desc or "Everyday", weather or "Any weather",
-                    style_level or "Any style"] if x
-    )
-    cards, answer = make_three_outfits(
-        closet, occasion=occasion, preferred_colors=pref_colors or ""
-    )
+def ui_stylist(user_id: str, event_desc: str, weather: str, style_level: str, pref_colors: str, retrieval_query: str):
+    if not user_id: return "Please enter a user name/ID first.", []
+    closet = ensure_db(user_id).all_items()
+    if not closet: return "Your closet is empty. Upload items first.", []
+    occasion = " · ".join(x for x in [event_desc or "Everyday", weather or "Any weather", style_level or "Any style"] if x)
+    cards, answer = make_three_outfits(closet, occasion=occasion, preferred_colors=pref_colors or "")
     return answer, cards
 
 
 def ui_insights(user_id: str, k: int):
-    if not user_id:
-        return "Please enter a user name/ID first."
+    if not user_id: return "Please enter a user name/ID first."
     result = ensure_db(user_id).cluster_items(k=int(k))
-    if result.get("note"):
-        return result["note"]
+    if result.get("note"): return result["note"]
     lines = ["### Wardrobe Clusters"]
     for cluster in result["clusters"]:
         lines.append(f"Cluster {cluster['cluster']} — {cluster['count']} items")
         for item in cluster["items"][:10]:
-            lines.append(
-                f"- {item['filename']} | {item['category']} | "
-                f"{', '.join(item['colors'])}"
-            )
+            lines.append(f"- {item['filename']} | {item['category']} | {', '.join(item['colors'])}")
         lines.append("")
     return "\n".join(lines)
 
 
 def check_pin(pin_input: str) -> bool:
     required = os.getenv("PIN_CODE", "").strip()
-    if not required:
-        return True
+    if not required: return True
     return (pin_input or "").strip() == required
