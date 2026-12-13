@@ -748,216 +748,216 @@ CUSTOM_CSS = """
 }
 """
 
-with gr.Blocks(
-    title="Virtual Wardrobe | AI Personal Stylist",
-    theme=gr.themes.Soft(
-        primary_hue="green",
-        secondary_hue="stone",
-        neutral_hue="slate",
-        radius_size="lg",
-        spacing_size="md",
-    ),
-    css=CUSTOM_CSS,
-) as demo:
-    gr.HTML("""
-    <div id="vw-header">
-        <div class="eyebrow">Your personal fashion space</div>
-        <h1>Virtual Wardrobe</h1>
-        <p>Build your digital closet, discover fresh outfit combinations,
-        and make getting dressed a little easier with your AI stylist.</p>
-    </div>
-    """)
+if __name__ == "__main__":
+    with gr.Blocks(
+        title="Virtual Wardrobe | AI Personal Stylist",
+        theme=gr.themes.Soft(
+            primary_hue="green",
+            secondary_hue="stone",
+            neutral_hue="slate",
+            radius_size="lg",
+            spacing_size="md",
+        ),
+        css=CUSTOM_CSS,
+    ) as demo:
+        gr.HTML("""
+        <div id="vw-header">
+            <div class="eyebrow">Your personal fashion space</div>
+            <h1>Virtual Wardrobe</h1>
+            <p>Build your digital closet, discover fresh outfit combinations,
+            and make getting dressed a little easier with your AI stylist.</p>
+        </div>
+        """)
 
-    with gr.Group(elem_id="vw-auth"):
-        gr.Markdown("### Welcome back")
-        gr.Markdown("Enter your wardrobe ID and unlock your personal closet.")
-        with gr.Row(equal_height=True):
-            user_id = gr.Textbox(
-                label="Wardrobe ID",
-                value="demo",
-                placeholder="Enter your user ID",
-                scale=2,
-            )
-            pin = gr.Textbox(
-                label="PIN (optional)",
-                type="password",
-                placeholder="Enter PIN if enabled",
-                scale=2,
-            )
-            auth_ok = gr.Checkbox(
-                label="Unlocked",
-                value=False,
-                interactive=False,
-                scale=1,
-            )
-            auth_btn = gr.Button("Unlock wardrobe", variant="primary", scale=1)
-
-    def do_auth(pin_val):
-        return check_pin(pin_val)
-
-    auth_btn.click(do_auth, inputs=[pin], outputs=[auth_ok])
-
-    with gr.Tabs():
-        with gr.Tab("＋  Add clothes"):
-            gr.Markdown("## Add to your wardrobe")
-            gr.Markdown(
-                "Upload clear photos of your clothing. The AI will analyze each "
-                "item and save it to your digital closet."
-            )
-            with gr.Row():
-                with gr.Column(scale=3):
-                    upload = gr.File(
-                        label="Choose clothing photos",
-                        file_types=["image"],
-                        file_count="multiple",
-                    )
-                    add_btn = gr.Button("Analyze & save items", variant="primary")
-                with gr.Column(scale=2):
-                    gr.Markdown(
-                        """
-                        **For the best results**
-                        - Use one clothing item per photo.
-                        - Choose clear, well-lit images.
-                        - Keep the item fully visible.
-                        - Upload different categories for more outfit choices.
-                        """
-                    )
-            add_status = gr.Markdown()
-            gr.Markdown("### Recently added")
-            gallery_add = gr.Gallery(
-                label="New wardrobe items",
-                columns=4,
-                height=390,
-                show_download_button=False,
-            )
-            add_btn.click(
-                fn=lambda ok, u, f: (
-                    ("Authentication required. Please unlock your wardrobe.", [])
-                    if not ok else ui_upload(u, f)
-                ),
-                inputs=[auth_ok, user_id, upload],
-                outputs=[add_status, gallery_add],
-            )
-
-        with gr.Tab("▦  My wardrobe"):
-            gr.Markdown("## Your clothing collection")
-            gr.Markdown("Browse everything you've saved or narrow your collection by category.")
-            with gr.Row():
-                cat = gr.Dropdown(
-                    choices=["all"] + CATEGORIES,
-                    value="all",
-                    label="Clothing category",
-                    scale=1,
-                )
-                query = gr.Textbox(
-                    label="Search your closet",
-                    placeholder="Try: cream sweater, blue jeans, black shoes",
+        with gr.Group(elem_id="vw-auth"):
+            gr.Markdown("### Welcome back")
+            gr.Markdown("Enter your wardrobe ID and unlock your personal closet.")
+            with gr.Row(equal_height=True):
+                user_id = gr.Textbox(
+                    label="Wardrobe ID",
+                    value="demo",
+                    placeholder="Enter your user ID",
                     scale=2,
                 )
-                browse_btn = gr.Button("Show my clothes", variant="primary", scale=1)
-            gallery_browse = gr.Gallery(
-                label="Wardrobe items",
-                columns=4,
-                height=560,
-                show_download_button=False,
-            )
-            browse_btn.click(
-                fn=lambda ok, u, c, q: (
-                    [] if not ok else ui_browse(u, c, q)
-                ),
-                inputs=[auth_ok, user_id, cat, query],
-                outputs=gallery_browse,
-            )
-
-        with gr.Tab("✧  AI stylist"):
-            gr.Markdown("## Let your AI stylist create an outfit")
-            gr.Markdown(
-                "Tell us where you're going and what the weather is like. Your stylist will create exactly three combinations, each using three pictures from your saved wardrobe."
-            )
-            with gr.Row():
-                with gr.Column(scale=3):
-                    event_desc = gr.Textbox(
-                        label="What's the occasion?",
-                        placeholder="e.g. university day, dinner with friends, interview",
-                    )
-                    with gr.Row():
-                        weather = gr.Dropdown(
-                            choices=["hot", "mild", "cool", "cold", "rainy"],
-                            value="mild",
-                            label="Weather",
-                        )
-                        style_level = gr.Dropdown(
-                            choices=["casual", "smart casual", "business", "formal"],
-                            value="smart casual",
-                            label="Dress code",
-                        )
-                    pref_colors = gr.Textbox(
-                        label="Colors you like",
-                        placeholder="e.g. black, beige, navy blue",
-                    )
-                    with gr.Accordion("Advanced search (optional)", open=False):
-                        retrieval_query = gr.Textbox(
-                            label="Search override",
-                            placeholder="Leave blank to use your occasion and preferences",
-                        )
-                    go_btn = gr.Button("✧  Generate 3 outfits", variant="primary")
-                with gr.Column(scale=2):
-                    gr.Markdown(
-                        """
-                        ### A little styling inspiration
-                        **Casual day** — comfortable pieces with easy color combinations.
-
-                        **Smart casual** — polished, relaxed looks for everyday plans.
-
-                        **Formal event** — coordinated pieces with a more refined feel.
-                        """
-                    )
-            out_md = gr.Markdown()
-            gr.Markdown("### Your 3 outfits · 3 pictures each")
-            related = gr.Gallery(
-                label="Relevant wardrobe items",
-                columns=4,
-                height=390,
-                show_download_button=False,
-            )
-            go_btn.click(
-                fn=lambda ok, u, a, b, c, d, e: (
-                    ("Authentication required. Please unlock your wardrobe.", [])
-                    if not ok else ui_stylist(u, a, b, c, d, e)
-                ),
-                inputs=[
-                    auth_ok, user_id, event_desc, weather, style_level,
-                    pref_colors, retrieval_query
-                ],
-                outputs=[out_md, related],
-            )
-
-        with gr.Tab("▤  Wardrobe insights"):
-            gr.Markdown("## Understand your wardrobe")
-            gr.Markdown(
-                "Explore groups of similar clothing items. Add more items to "
-                "your closet for more useful insights."
-            )
-            with gr.Row():
-                k_clusters = gr.Slider(
-                    2, 6, value=3, step=1, label="Number of clothing groups"
+                pin = gr.Textbox(
+                    label="PIN (optional)",
+                    type="password",
+                    placeholder="Enter PIN if enabled",
+                    scale=2,
                 )
-                insights_btn = gr.Button("Analyze my wardrobe", variant="primary")
-            insights_md = gr.Markdown()
-            insights_btn.click(
-                fn=lambda ok, u, k: (
-                    "Authentication required. Please unlock your wardrobe."
-                    if not ok else ui_insights(u, int(k))
-                ),
-                inputs=[auth_ok, user_id, k_clusters],
-                outputs=insights_md,
-            )
+                auth_ok = gr.Checkbox(
+                    label="Unlocked",
+                    value=False,
+                    interactive=False,
+                    scale=1,
+                )
+                auth_btn = gr.Button("Unlock wardrobe", variant="primary", scale=1)
 
-    gr.HTML("""
-    <div id="vw-footer">
-        VIRTUAL WARDROBE · Your closet, thoughtfully organized.
-    </div>
-    """)
+        def do_auth(pin_val):
+            return check_pin(pin_val)
 
-if __name__ == "__main__":
+        auth_btn.click(do_auth, inputs=[pin], outputs=[auth_ok])
+
+        with gr.Tabs():
+            with gr.Tab("＋  Add clothes"):
+                gr.Markdown("## Add to your wardrobe")
+                gr.Markdown(
+                    "Upload clear photos of your clothing. The AI will analyze each "
+                    "item and save it to your digital closet."
+                )
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        upload = gr.File(
+                            label="Choose clothing photos",
+                            file_types=["image"],
+                            file_count="multiple",
+                        )
+                        add_btn = gr.Button("Analyze & save items", variant="primary")
+                    with gr.Column(scale=2):
+                        gr.Markdown(
+                            """
+                            **For the best results**
+                            - Use one clothing item per photo.
+                            - Choose clear, well-lit images.
+                            - Keep the item fully visible.
+                            - Upload different categories for more outfit choices.
+                            """
+                        )
+                add_status = gr.Markdown()
+                gr.Markdown("### Recently added")
+                gallery_add = gr.Gallery(
+                    label="New wardrobe items",
+                    columns=4,
+                    height=390,
+                    show_download_button=False,
+                )
+                add_btn.click(
+                    fn=lambda ok, u, f: (
+                        ("Authentication required. Please unlock your wardrobe.", [])
+                        if not ok else ui_upload(u, f)
+                    ),
+                    inputs=[auth_ok, user_id, upload],
+                    outputs=[add_status, gallery_add],
+                )
+
+            with gr.Tab("▦  My wardrobe"):
+                gr.Markdown("## Your clothing collection")
+                gr.Markdown("Browse everything you've saved or narrow your collection by category.")
+                with gr.Row():
+                    cat = gr.Dropdown(
+                        choices=["all"] + CATEGORIES,
+                        value="all",
+                        label="Clothing category",
+                        scale=1,
+                    )
+                    query = gr.Textbox(
+                        label="Search your closet",
+                        placeholder="Try: cream sweater, blue jeans, black shoes",
+                        scale=2,
+                    )
+                    browse_btn = gr.Button("Show my clothes", variant="primary", scale=1)
+                gallery_browse = gr.Gallery(
+                    label="Wardrobe items",
+                    columns=4,
+                    height=560,
+                    show_download_button=False,
+                )
+                browse_btn.click(
+                    fn=lambda ok, u, c, q: (
+                        [] if not ok else ui_browse(u, c, q)
+                    ),
+                    inputs=[auth_ok, user_id, cat, query],
+                    outputs=gallery_browse,
+                )
+
+            with gr.Tab("✧  AI stylist"):
+                gr.Markdown("## Let your AI stylist create an outfit")
+                gr.Markdown(
+                    "Tell us where you're going and what the weather is like. Your stylist will create exactly three combinations, each using three pictures from your saved wardrobe."
+                )
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        event_desc = gr.Textbox(
+                            label="What's the occasion?",
+                            placeholder="e.g. university day, dinner with friends, interview",
+                        )
+                        with gr.Row():
+                            weather = gr.Dropdown(
+                                choices=["hot", "mild", "cool", "cold", "rainy"],
+                                value="mild",
+                                label="Weather",
+                            )
+                            style_level = gr.Dropdown(
+                                choices=["casual", "smart casual", "business", "formal"],
+                                value="smart casual",
+                                label="Dress code",
+                            )
+                        pref_colors = gr.Textbox(
+                            label="Colors you like",
+                            placeholder="e.g. black, beige, navy blue",
+                        )
+                        with gr.Accordion("Advanced search (optional)", open=False):
+                            retrieval_query = gr.Textbox(
+                                label="Search override",
+                                placeholder="Leave blank to use your occasion and preferences",
+                            )
+                        go_btn = gr.Button("✧  Generate 3 outfits", variant="primary")
+                    with gr.Column(scale=2):
+                        gr.Markdown(
+                            """
+                            ### A little styling inspiration
+                            **Casual day** — comfortable pieces with easy color combinations.
+
+                            **Smart casual** — polished, relaxed looks for everyday plans.
+
+                            **Formal event** — coordinated pieces with a more refined feel.
+                            """
+                        )
+                out_md = gr.Markdown()
+                gr.Markdown("### Your 3 outfits · 3 pictures each")
+                related = gr.Gallery(
+                    label="Relevant wardrobe items",
+                    columns=4,
+                    height=390,
+                    show_download_button=False,
+                )
+                go_btn.click(
+                    fn=lambda ok, u, a, b, c, d, e: (
+                        ("Authentication required. Please unlock your wardrobe.", [])
+                        if not ok else ui_stylist(u, a, b, c, d, e)
+                    ),
+                    inputs=[
+                        auth_ok, user_id, event_desc, weather, style_level,
+                        pref_colors, retrieval_query
+                    ],
+                    outputs=[out_md, related],
+                )
+
+            with gr.Tab("▤  Wardrobe insights"):
+                gr.Markdown("## Understand your wardrobe")
+                gr.Markdown(
+                    "Explore groups of similar clothing items. Add more items to "
+                    "your closet for more useful insights."
+                )
+                with gr.Row():
+                    k_clusters = gr.Slider(
+                        2, 6, value=3, step=1, label="Number of clothing groups"
+                    )
+                    insights_btn = gr.Button("Analyze my wardrobe", variant="primary")
+                insights_md = gr.Markdown()
+                insights_btn.click(
+                    fn=lambda ok, u, k: (
+                        "Authentication required. Please unlock your wardrobe."
+                        if not ok else ui_insights(u, int(k))
+                    ),
+                    inputs=[auth_ok, user_id, k_clusters],
+                    outputs=insights_md,
+                )
+
+        gr.HTML("""
+        <div id="vw-footer">
+            VIRTUAL WARDROBE · Your closet, thoughtfully organized.
+        </div>
+        """)
+
     demo.launch()
