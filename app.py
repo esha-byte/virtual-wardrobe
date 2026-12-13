@@ -1,5 +1,6 @@
 import os
 import json
+import re
 from pathlib import Path
 from io import BytesIO
 from uuid import uuid4
@@ -323,6 +324,7 @@ def get_supabase_client():
 
 class ClosetDB:
     """Supabase-backed wardrobe metadata and image storage."""
+
     def __init__(self, user_id: str, root: str = "data"):
         self.user_id = (user_id or "default").strip().replace("/", "_").replace("\\", "_")
         if not self.user_id:
@@ -338,8 +340,12 @@ class ClosetDB:
         return str(result)
 
     def _load(self):
-        response = (self.client.table("wardrobe_items").select("*")
-                    .eq("wardrobe_id", self.user_id).execute())
+        response = (
+            self.client.table("wardrobe_items")
+            .select("*")
+            .eq("wardrobe_id", self.user_id)
+            .execute()
+        )
         self.items = []
         for record in (response.data or []):
             item = dict(record)
@@ -347,42 +353,66 @@ class ClosetDB:
             item["color_names"] = item.get("color_names") or [
                 hex_to_color_name(c) for c in (item.get("colors") or [])
             ]
-            item["path"] = self._public_url(item.get("storage_path", "")) if item.get("storage_path") else ""
+            item["path"] = (
+                self._public_url(item.get("storage_path", ""))
+                if item.get("storage_path") else ""
+            )
             self.items.append(item)
 
     def update_category(self, item_id: int, category: str) -> bool:
         category = normalize_category(category)
         if category not in CATEGORIES:
             raise ValueError("Invalid clothing category.")
-        response = (self.client.table("wardrobe_items")
-                    .update({"category": category})
-                    .eq("id", int(item_id)).eq("wardrobe_id", self.user_id).execute())
+        response = (
+            self.client.table("wardrobe_items")
+            .update({"category": category})
+            .eq("id", int(item_id))
+            .eq("wardrobe_id", self.user_id)
+            .execute()
+        )
         self._load()
         return bool(response.data)
 
     def add_item(self, pil_img: Image.Image, original_name: str) -> Dict[str, Any]:
         pil_img = pil_img.convert("RGB")
-        safe_name = Path(original_name or "item.jpg").name.replace(" ", "_")
-        filename = f"{uuid4().hex[:10]}_{safe_name}"
-        storage_path = f"{self.user_id}/{filename.rsplit('.', 1)[0]}.jpg"
 
-        # Run the existing AI analysis before saving the record.
+        # Preserve the original filename for display in the app/database.
+        original_filename = Path(original_name or "item.jpg").name
+
+        # Create a Supabase-safe filename: ASCII letters, digits, underscores and hyphens.
+        safe_stem = Path(original_filename).stem
+        safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_stem)
+        safe_stem = safe_stem.strip("_-")[:80] or "clothing_item"
+
+        # Sanitize the folder component as well.
+        safe_user_id = re.sub(r"[^A-Za-z0-9_-]+", "_", self.user_id)
+        safe_user_id = safe_user_id.strip("_-") or "default"
+
+        # Unique path prevents filename collisions.
+        storage_path = f"{safe_user_id}/{uuid4().hex}_{safe_stem}.jpg"
+
+        # Run the existing AI analysis.
         colors = dominant_colors(pil_img, k=3)
         caption = image_to_caption(pil_img)
         category = normalize_category(classify_category(pil_img))
         vector = embed_image(pil_img)[0].tolist()
 
+        # Convert image to JPEG for consistent storage.
         image_buffer = BytesIO()
         pil_img.save(image_buffer, format="JPEG", quality=90)
         image_bytes = image_buffer.getvalue()
+
+        # Upload image to Supabase Storage.
         self.client.storage.from_(SUPABASE_BUCKET).upload(
-            storage_path, image_bytes,
+            storage_path,
+            image_bytes,
             {"content-type": "image/jpeg", "upsert": "true"}
         )
 
+        # Save metadata in Supabase. Keep original filename for user display.
         payload = {
             "wardrobe_id": self.user_id,
-            "filename": filename,
+            "filename": original_filename,
             "storage_path": storage_path,
             "caption": caption,
             "category": category,
@@ -390,9 +420,17 @@ class ClosetDB:
             "color_names": [hex_to_color_name(c) for c in colors],
             "vec": vector,
         }
-        response = self.client.table("wardrobe_items").insert(payload).execute()
+
+        response = (
+            self.client.table("wardrobe_items")
+            .insert(payload)
+            .execute()
+        )
         if not response.data:
-            raise RuntimeError("Image uploaded, but Supabase did not return the saved wardrobe record.")
+            raise RuntimeError(
+                "Image uploaded, but Supabase did not return the saved wardrobe record."
+            )
+
         row = dict(response.data[0])
         row["path"] = self._public_url(storage_path)
         row["category"] = normalize_category(row.get("category", category))
@@ -429,11 +467,20 @@ class ClosetDB:
         clusters = []
         for cluster_id in range(k):
             members = [usable[i] for i, label in enumerate(labels) if label == cluster_id]
-            clusters.append({"cluster": cluster_id, "count": len(members), "items": [
-                {"filename": x["filename"], "category": x["category"], "colors": x.get("colors", [])}
-                for x in members
-            ]})
+            clusters.append({
+                "cluster": cluster_id,
+                "count": len(members),
+                "items": [
+                    {
+                        "filename": x["filename"],
+                        "category": x["category"],
+                        "colors": x.get("colors", [])
+                    }
+                    for x in members
+                ]
+            })
         return {"clusters": clusters, "note": ""}
+
 
 def ensure_db(user_id: str) -> ClosetDB:
     return ClosetDB(user_id=user_id, root="data")
@@ -444,63 +491,125 @@ def set_item_category(user_id: str, item_id: int, category: str) -> bool:
 
 
 def ui_upload(user_id: str, upload_files):
-    if not user_id: return "Please enter a user name/ID first.", []
-    if not upload_files: return "No images uploaded.", []
+    if not user_id:
+        return "Please enter a user name/ID first.", []
+    if not upload_files:
+        return "No images uploaded.", []
+
     db = ensure_db(user_id)
     cards, errors = [], []
+
     for file in upload_files:
         try:
-            file_path = getattr(file, "name", file)
-            with Image.open(file_path) as image_file: pil_img = image_file.convert("RGB")
-            row = db.add_item(pil_img, os.path.basename(str(file_path)))
+            # Streamlit UploadedFile is file-like; use it directly.
+            if hasattr(file, "getvalue"):
+                image_bytes = file.getvalue()
+                with Image.open(BytesIO(image_bytes)) as image_file:
+                    pil_img = image_file.convert("RGB")
+                original_name = getattr(file, "name", "item.jpg")
+            else:
+                file_path = getattr(file, "name", file)
+                with Image.open(file_path) as image_file:
+                    pil_img = image_file.convert("RGB")
+                original_name = os.path.basename(str(file_path))
+
+            row = db.add_item(pil_img, original_name)
             names = ", ".join(get_item_color_names(row))
-            caption = f"{row['filename']}\nDescription: {row['caption']}\nCategory: {row['category']}\nDetected colors: {names}\nColor codes: {', '.join(row['colors'])}"
-            cards.append((row["path"], caption))
+            caption_text = (
+                f"{row['filename']}\n"
+                f"Description: {row['caption']}\n"
+                f"Category: {row['category']}\n"
+                f"Detected colors: {names}\n"
+                f"Color codes: {', '.join(row['colors'])}"
+            )
+            cards.append((row["path"], caption_text))
         except Exception as exc:
             errors.append(f"{getattr(file, 'name', str(file))}: {exc}")
+
     message = f"Added {len(cards)} item(s) to closet '{user_id}'."
-    if errors: message += "\n\nSome files could not be processed:\n" + "\n".join(errors[:5])
+    if errors:
+        message += "\n\nSome files could not be processed:\n" + "\n".join(errors[:5])
     return message, cards
 
 
 def ui_browse(user_id: str, filter_cat: str, text_query: str):
-    if not user_id: return []
+    if not user_id:
+        return []
     db = ensure_db(user_id)
     items = db.search_text(text_query, top_k=24) if text_query else db.all_items()
+
     if filter_cat and filter_cat.lower() != "all":
         wanted = normalize_category(filter_cat)
-        items = [item for item in items if normalize_category(item.get("category")) == wanted]
+        items = [
+            item for item in items
+            if normalize_category(item.get("category")) == wanted
+        ]
+
     cards = []
     for item in items:
         names = ", ".join(get_item_color_names(item))
-        caption = f"{item.get('filename', '')}\nDescription: {item.get('caption', '')}\nCategory: {normalize_category(item.get('category'))}\nDetected colors: {names}\nColor codes: {', '.join(item.get('colors', []))}"
-        if item.get("path"): cards.append((item["path"], caption))
+        caption_text = (
+            f"{item.get('filename', '')}\n"
+            f"Description: {item.get('caption', '')}\n"
+            f"Category: {normalize_category(item.get('category'))}\n"
+            f"Detected colors: {names}\n"
+            f"Color codes: {', '.join(item.get('colors', []))}"
+        )
+        if item.get("path"):
+            cards.append((item["path"], caption_text))
     return cards
 
 
-def ui_stylist(user_id: str, event_desc: str, weather: str, style_level: str, pref_colors: str, retrieval_query: str):
-    if not user_id: return "Please enter a user name/ID first.", []
+def ui_stylist(
+    user_id: str,
+    event_desc: str,
+    weather: str,
+    style_level: str,
+    pref_colors: str,
+    retrieval_query: str
+):
+    if not user_id:
+        return "Please enter a user name/ID first.", []
     closet = ensure_db(user_id).all_items()
-    if not closet: return "Your closet is empty. Upload items first.", []
-    occasion = " · ".join(x for x in [event_desc or "Everyday", weather or "Any weather", style_level or "Any style"] if x)
-    cards, answer = make_three_outfits(closet, occasion=occasion, preferred_colors=pref_colors or "")
+    if not closet:
+        return "Your closet is empty. Upload items first.", []
+
+    occasion = " · ".join(
+        x for x in [
+            event_desc or "Everyday",
+            weather or "Any weather",
+            style_level or "Any style"
+        ] if x
+    )
+    cards, answer = make_three_outfits(
+        closet,
+        occasion=occasion,
+        preferred_colors=pref_colors or ""
+    )
     return answer, cards
 
 
 def ui_insights(user_id: str, k: int):
-    if not user_id: return "Please enter a user name/ID first."
+    if not user_id:
+        return "Please enter a user name/ID first."
+
     result = ensure_db(user_id).cluster_items(k=int(k))
-    if result.get("note"): return result["note"]
+    if result.get("note"):
+        return result["note"]
+
     lines = ["### Wardrobe Clusters"]
     for cluster in result["clusters"]:
         lines.append(f"Cluster {cluster['cluster']} — {cluster['count']} items")
         for item in cluster["items"][:10]:
-            lines.append(f"- {item['filename']} | {item['category']} | {', '.join(item['colors'])}")
+            lines.append(
+                f"- {item['filename']} | {item['category']} | {', '.join(item['colors'])}"
+            )
         lines.append("")
     return "\n".join(lines)
 
 
 def check_pin(pin_input: str) -> bool:
     required = os.getenv("PIN_CODE", "").strip()
-    if not required: return True
+    if not required:
+        return True
     return (pin_input or "").strip() == required
