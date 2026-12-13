@@ -1,101 +1,191 @@
 import os
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Union
+from typing import List, Dict, Any, Union
+
 import numpy as np
 from PIL import Image
-import gradio as gr
-
 import torch
-from transformers import CLIPProcessor, CLIPModel, BlipForConditionalGeneration, BlipProcessor
-from transformers import pipeline
-from huggingface_hub import InferenceClient
+from transformers import CLIPModel, CLIPProcessor, BlipForConditionalGeneration, BlipProcessor
 
-# Optional vector backends
-try:
-    import faiss  # faiss-cpu
-except Exception:
-    faiss = None
-
-try:
-    from qdrant_client import QdrantClient
-    from qdrant_client.http.models import VectorParams, Distance, PointStruct
-except Exception:
-    QdrantClient = None
-
-try:
-    from pymilvus import connections, FieldSchema, CollectionSchema, DataType, Collection, utility
-except Exception:
-    connections = None
-    Collection = None
-
-# Clustering (optional insights tab)
 try:
     from sklearn.cluster import KMeans
 except Exception:
     KMeans = None
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+CATEGORIES = ["tops", "bottoms", "dress", "outerwear", "shoes", "bag", "accessories"]
+
+CATEGORY_DESCRIPTIONS = {
+    "tops": [
+        "a shirt, blouse, t-shirt, sweater, hoodie or crop top worn on the upper body",
+        "a photograph of a women's top or upper body clothing",
+        "a fashion product photo of a top garment"
+    ],
+    "bottoms": [
+        "trousers, jeans, pants, leggings, shorts or a skirt worn on the lower body",
+        "a photograph of women's lower body clothing",
+        "a fashion product photo of pants or a skirt"
+    ],
+    "dress": [
+        "a one-piece dress, maxi dress, mini dress or gown",
+        "a photograph of a women's dress",
+        "a fashion product photo of a dress"
+    ],
+    "outerwear": [
+        "a jacket, coat, blazer, cardigan or vest worn over clothing",
+        "a photograph of outerwear",
+        "a fashion product photo of a coat or jacket"
+    ],
+    "shoes": [
+        "footwear such as shoes, sneakers, boots, heels, flats or sandals",
+        "a photograph of a pair of shoes",
+        "a fashion product photo of footwear"
+    ],
+    "bag": [
+        "a handbag, purse, backpack, tote bag or shoulder bag",
+        "a photograph of a fashion bag",
+        "a fashion product photo of a handbag"
+    ],
+    "accessories": [
+        "fashion accessories such as jewelry, a belt, scarf, hat or sunglasses",
+        "a photograph of fashion jewelry or accessories",
+        "a fashion product photo of an accessory"
+    ]
+}
+CATEGORY_PROMPTS = [
+    prompt for category in CATEGORIES
+    for prompt in CATEGORY_DESCRIPTIONS[category]
+]
 
 _clip_model = None
 _clip_processor = None
 _blip_model = None
 _blip_processor = None
-_flan_pipe = None
 
-CATEGORIES = ["tops", "bottoms", "dress", "outerwear", "shoes", "bag", "accessories"]
-CATEGORY_PROMPTS = [f"a photo of {c}" for c in CATEGORIES]
 
 def get_clip():
     global _clip_model, _clip_processor
     if _clip_model is None or _clip_processor is None:
-        _clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(DEVICE)
-        _clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        _clip_model = CLIPModel.from_pretrained(
+            "openai/clip-vit-base-patch32"
+        ).to(DEVICE)
+        _clip_processor = CLIPProcessor.from_pretrained(
+            "openai/clip-vit-base-patch32"
+        )
+        _clip_model.eval()
     return _clip_model, _clip_processor
+
 
 def get_blip():
     global _blip_model, _blip_processor
     if _blip_model is None or _blip_processor is None:
-        _blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base").to(DEVICE)
-        _blip_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+        _blip_model = BlipForConditionalGeneration.from_pretrained(
+            "Salesforce/blip-image-captioning-base"
+        ).to(DEVICE)
+        _blip_processor = BlipProcessor.from_pretrained(
+            "Salesforce/blip-image-captioning-base"
+        )
+        _blip_model.eval()
     return _blip_model, _blip_processor
 
-def get_flan():
-    global _flan_pipe
-    if _flan_pipe is None:
-        _flan_pipe = pipeline("text2text-generation", model="google/flan-t5-large", device=0 if DEVICE == "cuda" else -1)
-    return _flan_pipe
+
+def _normalise_features(features):
+    # Handle Transformers versions that return a model-output object.
+    if not torch.is_tensor(features):
+        if getattr(features, "pooler_output", None) is not None:
+            features = features.pooler_output
+        elif getattr(features, "image_embeds", None) is not None:
+            features = features.image_embeds
+        elif getattr(features, "text_embeds", None) is not None:
+            features = features.text_embeds
+        elif getattr(features, "last_hidden_state", None) is not None:
+            features = features.last_hidden_state[:, 0, :]
+        else:
+            raise TypeError("The CLIP model did not return a usable feature tensor.")
+    return torch.nn.functional.normalize(features, p=2, dim=-1)
+
+
+def embed_image(pil_img: Image.Image) -> np.ndarray:
+    model, processor = get_clip()
+    inputs = processor(images=pil_img.convert("RGB"), return_tensors="pt").to(DEVICE)
+    with torch.no_grad():
+        # Use the vision encoder and projection directly for compatibility
+        # with Transformers versions that return a model-output object.
+        vision_output = model.vision_model(
+            pixel_values=inputs["pixel_values"]
+        )
+        pooled = getattr(vision_output, "pooler_output", None)
+        if pooled is None:
+            pooled = vision_output.last_hidden_state[:, 0, :]
+        features = model.visual_projection(pooled)
+        features = _normalise_features(features)
+    return features.cpu().numpy().astype("float32")
+
+
+def embed_text(texts: Union[str, List[str]]) -> np.ndarray:
+    model, processor = get_clip()
+    if isinstance(texts, str):
+        texts = [texts]
+    inputs = processor(
+        text=texts, return_tensors="pt", padding=True, truncation=True
+    ).to(DEVICE)
+    with torch.no_grad():
+        text_output = model.text_model(
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs.get("attention_mask")
+        )
+        pooled = getattr(text_output, "pooler_output", None)
+        if pooled is None:
+            pooled = text_output.last_hidden_state[
+                torch.arange(text_output.last_hidden_state.shape[0], device=DEVICE),
+                inputs["attention_mask"].sum(dim=-1) - 1
+            ]
+        features = model.text_projection(pooled)
+        features = _normalise_features(features)
+    return features.cpu().numpy().astype("float32")
+
+
+def classify_category(pil_img: Image.Image) -> str:
+    image_vector = embed_image(pil_img)
+    text_vectors = embed_text(CATEGORY_PROMPTS)
+    similarities = (image_vector @ text_vectors.T).reshape(-1)
+
+    scores = {}
+    offset = 0
+    for category in CATEGORIES:
+        scores[category] = float(similarities[offset:offset + 3].mean())
+        offset += 3
+    return max(scores, key=scores.get)
+
 
 def dominant_colors(pil_img: Image.Image, k: int = 3):
     img = pil_img.convert("RGB").resize((128, 128))
-    arr = np.array(img).reshape(-1, 3).astype(np.float32)
+    pixels = np.asarray(img).reshape(-1, 3).astype(np.float32)
     rng = np.random.default_rng(42)
-    centers = arr[rng.choice(arr.shape[0], k, replace=False)]
+    centers = pixels[rng.choice(len(pixels), min(k, len(pixels)), replace=False)]
     for _ in range(8):
-        dists = ((arr[:, None, :] - centers[None, :, :]) ** 2).sum(-1)
-        labels = dists.argmin(axis=1)
-        for i in range(k):
-            pts = arr[labels == i]
-            if len(pts) > 0:
-                centers[i] = pts.mean(axis=0)
-    counts = np.bincount(labels, minlength=k)
-    order = np.argsort(-counts)
-    hexes = []
-    for i in order:
+        distances = ((pixels[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+        labels = distances.argmin(axis=1)
+        for i in range(len(centers)):
+            points = pixels[labels == i]
+            if len(points):
+                centers[i] = points.mean(axis=0)
+    counts = np.bincount(labels, minlength=len(centers))
+    result = []
+    for i in np.argsort(-counts):
         r, g, b = centers[i].clip(0, 255).astype(int)
-        hexes.append(f"#{r:02x}{g:02x}{b:02x}")
-    return hexes
+        result.append(f"#{r:02x}{g:02x}{b:02x}")
+    return result
 
 
 def hex_to_color_name(hex_color: str) -> str:
-    """Convert a detected HEX color into a simple human-readable color label."""
     try:
         value = hex_color.lstrip("#")
         r, g, b = (int(value[i:i + 2], 16) for i in (0, 2, 4))
     except Exception:
         return "Unknown"
 
-    # Handle near-neutral colors first.
     high, low = max(r, g, b), min(r, g, b)
     if high < 45:
         return "Black"
@@ -107,8 +197,6 @@ def hex_to_color_name(hex_color: str) -> str:
         if high < 190:
             return "Grey"
         return "Off-white"
-
-    # Map saturated colors to readable basic fashion color names.
     if r > 175 and g > 125 and b < 115 and r - b > 55:
         return "Beige" if r - g < 55 else "Camel"
     if r > 150 and g < 100 and b < 110:
@@ -123,55 +211,83 @@ def hex_to_color_name(hex_color: str) -> str:
         return "Blue"
     if r > 140 and g > 105 and b < 100:
         return "Orange"
-    if r > 125 and g > 105 and b > 75 and abs(r-g) < 55:
-        return "Khaki"
     if r > 140 and b > 110 and g < 125:
         return "Purple"
+    if r > 125 and g > 105 and b > 75 and abs(r - g) < 55:
+        return "Khaki"
     return "Mixed"
 
 
 def get_item_color_names(item: Dict[str, Any]) -> List[str]:
-    """Support both new records and older wardrobe records containing HEX only."""
     saved = item.get("color_names")
     if saved:
         return saved
     return [hex_to_color_name(c) for c in item.get("colors", [])]
 
 
-def _occasion_item_score(item: Dict[str, Any], occasion: str, preferred_colors: str = "") -> float:
-    """Lightweight occasion-aware ranking using item filename/caption/category."""
+def image_to_caption(pil_img: Image.Image) -> str:
+    model, processor = get_blip()
+    inputs = processor(images=pil_img.convert("RGB"), return_tensors="pt").to(DEVICE)
+    with torch.no_grad():
+        output = model.generate(**inputs, max_new_tokens=30)
+    return processor.decode(output[0], skip_special_tokens=True)
+
+
+def normalize_category(value: str) -> str:
+    value = str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+    aliases = {
+        "top": "tops", "shirt": "tops", "shirts": "tops", "blouse": "tops",
+        "t shirt": "tops", "tee": "tops", "sweater": "tops", "hoodie": "tops",
+        "bottom": "bottoms", "pant": "bottoms", "pants": "bottoms",
+        "trouser": "bottoms", "trousers": "bottoms", "jeans": "bottoms",
+        "shorts": "bottoms", "skirt": "bottoms",
+        "jacket": "outerwear", "coat": "outerwear", "blazer": "outerwear",
+        "cardigan": "outerwear", "shoe": "shoes", "footwear": "shoes",
+        "sneaker": "shoes", "sneakers": "shoes", "heels": "shoes",
+        "sandals": "shoes", "handbag": "bag", "purse": "bag", "backpack": "bag",
+        "accessory": "accessories", "jewelry": "accessories"
+    }
+    return aliases.get(value, value)
+
+
+def _occasion_item_score(item: Dict[str, Any], occasion: str,
+                         preferred_colors: str = "") -> float:
     text = " ".join([
         str(item.get("filename", "")),
         str(item.get("caption", "")),
-        str(item.get("category", "")),
+        str(item.get("category", ""))
     ]).lower()
     occ = (occasion or "everyday").lower()
     score = 0.0
 
-    formal_terms = ("interview", "office", "work", "meeting", "business", "formal", "presentation")
-    campus_terms = ("university", "college", "campus", "class", "lecture", "school", "everyday")
-    party_terms = ("party", "date", "dinner", "wedding", "celebration", "event")
-    sport_terms = ("gym", "workout", "sport", "running", "hiking")
+    formal = ("interview", "office", "work", "meeting", "business", "formal", "presentation")
+    casual = ("university", "college", "campus", "class", "lecture", "school", "everyday")
+    party = ("party", "date", "dinner", "wedding", "celebration", "event")
+    sport = ("gym", "workout", "sport", "running", "hiking")
 
-    if any(term in occ for term in formal_terms):
+    if any(term in occ for term in formal):
         if any(w in text for w in ("blazer", "shirt", "trouser", "formal", "suit", "loafer", "heel", "coat")):
             score += 5
         if any(w in text for w in ("sneaker", "hoodie", "jogger", "shorts", "flip flop")):
             score -= 3
-    elif any(term in occ for term in campus_terms):
+    elif any(term in occ for term in casual):
         if any(w in text for w in ("jeans", "sneaker", "t-shirt", "tee", "hoodie", "backpack", "flat", "casual")):
             score += 5
         if any(w in text for w in ("suit", "tuxedo", "stiletto", "formal gown")):
             score -= 3
-    elif any(term in occ for term in party_terms):
+    elif any(term in occ for term in party):
         if any(w in text for w in ("dress", "heel", "jacket", "skirt", "elegant", "party")):
             score += 4
-    elif any(term in occ for term in sport_terms):
-        if any(w in text for w in ("sports", "athletic", "running", "sneaker", "legging", "shorts")):
+    elif any(term in occ for term in sport):
+        if any(w in text for w in ("athletic", "running", "sneaker", "legging", "shorts")):
             score += 5
 
-    wanted = [w.strip().lower() for w in (preferred_colors or "").replace("/", ",").split(",") if w.strip()]
-    item_colors = [c.lower() for c in get_item_color_names(item)]
+    wanted = [
+        x.strip().lower()
+        for x in (preferred_colors or "").replace("/", ",").split(",")
+        if x.strip()
+    ]
+    item_colors = [x.lower() for x in get_item_color_names(item)]
     for color in wanted:
         if any(color in detected or detected in color for detected in item_colors):
             score += 2
@@ -180,282 +296,161 @@ def _occasion_item_score(item: Dict[str, Any], occasion: str, preferred_colors: 
 
 def make_three_outfits(items: List[Dict[str, Any]], occasion: str,
                        preferred_colors: str = ""):
-    """Build three unique outfits; rank pieces for the requested occasion."""
-    tops = [x for x in items if x.get("category") == "tops"]
-    bottoms = [x for x in items if x.get("category") == "bottoms"]
-    third_groups = [
-        [x for x in items if x.get("category") == "shoes"],
-        [x for x in items if x.get("category") == "outerwear"],
-        [x for x in items if x.get("category") in ("bag", "accessories")],
-    ]
-    third_items = next((group for group in third_groups if group), [])
+    tops, bottoms, third_items = [], [], []
+
+    for item in items:
+        category = normalize_category(item.get("category"))
+        if category == "tops":
+            tops.append(item)
+        elif category == "bottoms":
+            bottoms.append(item)
+        elif category in ("shoes", "outerwear", "bag", "accessories"):
+            third_items.append(item)
 
     if not tops or not bottoms or not third_items:
         missing = []
-        if not tops: missing.append("tops")
-        if not bottoms: missing.append("bottoms")
-        if not third_items: missing.append("shoes, outerwear, or accessories")
-        return [], ("I need at least one **top**, one **bottom**, and one "
-                    "**shoe / outerwear / accessory** item to make a 3-picture outfit. "
-                    "Missing: " + ", ".join(missing) + ". Add items or check their category labels.")
+        if not tops:
+            missing.append("tops")
+        if not bottoms:
+            missing.append("bottoms")
+        if not third_items:
+            missing.append("shoes, outerwear, bags or accessories")
+        return [], (
+            "I couldn't find all required clothing categories. Missing: "
+            + ", ".join(missing)
+            + ". Please check the category labels in your wardrobe."
+        )
 
     candidates = []
-    seen = set()
     for top in tops:
         for bottom in bottoms:
             for third in third_items:
-                ids = (top["id"], bottom["id"], third["id"])
-                if len(set(ids)) != 3 or ids in seen:
+                ids = (top.get("id"), bottom.get("id"), third.get("id"))
+                if None in ids or len(set(ids)) != 3:
                     continue
-                seen.add(ids)
-                color_set = set(get_item_color_names(top) + get_item_color_names(bottom) + get_item_color_names(third))
-                occasion_score = sum(_occasion_item_score(x, occasion, preferred_colors) for x in (top, bottom, third))
-                # Color variety is a small tie-breaker; occasion fit matters more.
-                score = occasion_score + 0.35 * len(color_set)
-                candidates.append({"items": (top, bottom, third), "ids": frozenset(ids), "score": score})
+                trio = (top, bottom, third)
+                score = sum(
+                    _occasion_item_score(x, occasion, preferred_colors)
+                    for x in trio
+                )
+                candidates.append({
+                    "items": trio,
+                    "ids": frozenset(ids),
+                    "score": score
+                })
 
     if not candidates:
-        return [], "I couldn't form complete outfits. Please check that your wardrobe has different items in the required categories."
+        return [], "I couldn't form outfits. Please check your saved wardrobe items."
 
-    # Greedy selection: prioritize occasion relevance, then strongly penalize reuse.
-    # A signature set prevents the same exact combination appearing twice.
-    selected = []
-    used_ids = set()
-    used_signatures = set()
+    # Prefer outfits with unused items, but allow reuse if the closet is small.
+    selected, used_ids, used_combinations = [], set(), set()
     for _ in range(3):
-        remaining = [c for c in candidates if c["ids"] not in used_signatures]
+        remaining = [
+            c for c in candidates if c["ids"] not in used_combinations
+        ]
         if not remaining:
             break
         best = max(
             remaining,
             key=lambda c: (
-                c["score"] - 100 * len(c["ids"] & used_ids),
-                -sum(int(i) for i in c["ids"]),
-            ),
+                c["score"] - 4 * len(c["ids"] & used_ids),
+                -len(c["ids"] & used_ids)
+            )
         )
         selected.append(best["items"])
         used_ids.update(best["ids"])
-        used_signatures.add(best["ids"])
+        used_combinations.add(best["ids"])
 
-    if len(selected) < 3:
-        return [], (f"I found only {len(selected)} distinct complete outfit(s) in this wardrobe. "
-                    "Add more tops, bottoms, and shoes/accessories to create three different outfits without repeating the same pieces.")
+    if not selected:
+        return [], "Please add more clothing items to generate outfit combinations."
 
-    cards = []
-    lines = ["## Your 3 outfit combinations", f"Occasion: **{occasion or 'Everyday'}**", ""]
+    cards, lines = [], [
+        "## Your outfit recommendations",
+        f"Occasion: **{occasion or 'Everyday'}**",
+        ""
+    ]
     for number, trio in enumerate(selected, start=1):
         lines.append(f"### Outfit {number}")
         for role, item in zip(("Top", "Bottom", "Shoes / third piece"), trio):
-            names = ", ".join(get_item_color_names(item))
-            lines.append(f"- **{role}:** {item['filename']} — {item.get('caption', '')} ({item['category']}; colors: {names})")
-            cards.append((item["path"], f"OUTFIT {number} · {role}\n{item['filename']}\n{item.get('caption', '')}\nCategory: {item['category']}\nColors: {names}"))
+            colors = ", ".join(get_item_color_names(item))
+            category = normalize_category(item.get("category"))
+            lines.append(
+                f"- **{role}:** {item.get('filename', 'Wardrobe item')} "
+                f"({category}; colors: {colors})"
+            )
+            cards.append((
+                item["path"],
+                f"OUTFIT {number} · {role}\n"
+                f"{item.get('filename', '')}\n"
+                f"{item.get('caption', '')}\n"
+                f"Category: {category}\nColors: {colors}"
+            ))
         lines.append("")
-    lines.append("All three combinations use different wardrobe pieces. Occasion and preferred-color matches are used when item descriptions provide enough clues.")
+
+    if len(selected) < 3:
+        lines.append(
+            f"*Your closet currently supports {len(selected)} distinct combination(s). "
+            "Add more items for more variety.*"
+        )
+    else:
+        lines.append(
+            "Recommendations use your saved clothing, occasion and preferred colors."
+        )
     return cards, "\n".join(lines)
 
-def image_to_caption(pil_img: Image.Image) -> str:
-    blip_model, blip_processor = get_blip()
-    inputs = blip_processor(images=pil_img, return_tensors="pt").to(DEVICE)
-    with torch.no_grad():
-        out = blip_model.generate(**inputs, max_new_tokens=30)
-    return blip_processor.decode(out[0], skip_special_tokens=True)
-
-def embed_image(pil_img: Image.Image) -> np.ndarray:
-    clip_model, clip_processor = get_clip()
-    inputs = clip_processor(images=pil_img, return_tensors="pt").to(DEVICE)
-    with torch.no_grad():
-        img_feat = clip_model.get_image_features(**inputs)
-        # Newer Transformers versions may return a model-output object
-        # instead of a tensor. Prefer the pooled embedding when available.
-        if not torch.is_tensor(img_feat):
-            if getattr(img_feat, "pooler_output", None) is not None:
-                img_feat = img_feat.pooler_output
-            elif getattr(img_feat, "last_hidden_state", None) is not None:
-                img_feat = img_feat.last_hidden_state[:, 0, :]
-            else:
-                raise TypeError("CLIP image encoder did not return a usable feature tensor")
-        img_feat = img_feat / img_feat.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
-    return img_feat.detach().cpu().numpy().astype("float32")
-
-def embed_text(texts: Union[str, List[str]]) -> np.ndarray:
-    clip_model, clip_processor = get_clip()
-    if isinstance(texts, str):
-        texts = [texts]
-    inputs = clip_processor(text=texts, return_tensors="pt", padding=True).to(DEVICE)
-    with torch.no_grad():
-        txt_feat = clip_model.get_text_features(**inputs)
-        # Handle both tensor and ModelOutput return types across Transformers versions.
-        if not torch.is_tensor(txt_feat):
-            if getattr(txt_feat, "pooler_output", None) is not None:
-                txt_feat = txt_feat.pooler_output
-            elif getattr(txt_feat, "last_hidden_state", None) is not None:
-                txt_feat = txt_feat.last_hidden_state[:, 0, :]
-            else:
-                raise TypeError("CLIP text encoder did not return a usable feature tensor")
-        txt_feat = txt_feat / txt_feat.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
-    return txt_feat.detach().cpu().numpy().astype("float32")
-
-def classify_category(pil_img: Image.Image) -> str:
-    img_vec = embed_image(pil_img)
-    txt_vecs = embed_text(CATEGORY_PROMPTS)
-    sims = (img_vec @ txt_vecs.T).squeeze(0)
-    idx = int(np.argmax(sims))
-    return CATEGORIES[idx]
-
-class VectorBackendBase:
-    def add(self, vectors, ids): ...
-    def search(self, query, top_k): ...
-    def dim(self): ...
-
-class FaissBackend(VectorBackendBase):
-    def __init__(self, dim: int = 512, index_path: Path | None = None):
-        self.dim_ = dim
-        self.index_path = index_path
-        self.index = None
-        if faiss is not None and index_path is not None and index_path.exists():
-            try:
-                self.index = faiss.read_index(str(index_path))
-            except Exception:
-                self.index = None
-    def _ensure(self):
-        if faiss is None:
-            return None
-        if self.index is None:
-            self.index = faiss.IndexFlatIP(self.dim_)
-        return self.index
-    def add(self, vectors, ids):
-        idx = self._ensure()
-        if idx is None:
-            return
-        idx.add(vectors.astype("float32"))
-    def search(self, query, top_k):
-        if self.index is None:
-            return [], []
-        D, I = self.index.search(query.astype("float32"), top_k)
-        return D[0].tolist(), I[0].tolist()
-    def save(self, path: Path):
-        if self.index is not None and faiss is not None:
-            faiss.write_index(self.index, str(path))
-    def dim(self):
-        return self.dim_
-
-class QdrantBackend(VectorBackendBase):
-    def __init__(self, dim: int = 512, user_id: str = "default"):
-        if QdrantClient is None:
-            raise RuntimeError("qdrant-client not installed")
-        url = os.getenv("QDRANT_URL", "http://localhost:6333")
-        api_key = os.getenv("QDRANT_API_KEY", None)
-        self.client = QdrantClient(url=url, api_key=api_key)
-        self.collection = f"virtual_closet_{user_id}"
-        if not self.client.collection_exists(self.collection):
-            self.client.recreate_collection(
-                collection_name=self.collection,
-                vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-            )
-        self.dim_ = dim
-    def add(self, vectors, ids):
-        payloads = [{"row_id": int(i)} for i in ids]
-        points = [PointStruct(id=int(i), vector=vec.tolist(), payload=payloads[j])
-                  for j, (i, vec) in enumerate(zip(ids, vectors))]
-        self.client.upsert(collection_name=self.collection, points=points)
-    def search(self, query, top_k):
-        res = self.client.search(collection_name=self.collection, query_vector=query[0].tolist(), limit=top_k)
-        return [float(p.score) for p in res], [int(p.id) for p in res]
-    def dim(self):
-        return self.dim_
-
-class MilvusBackend(VectorBackendBase):
-    def __init__(self, dim: int = 512, user_id: str = "default"):
-        if connections is None or Collection is None:
-            raise RuntimeError("pymilvus not installed")
-        host = os.getenv("MILVUS_HOST", "localhost")
-        port = os.getenv("MILVUS_PORT", "19530")
-        connections.connect(alias="default", host=host, port=port)
-        self.collection_name = f"virtual_closet_{user_id}"
-        self.dim_ = dim
-        if not utility.has_collection(self.collection_name):
-            fields = [
-                FieldSchema(name="id", dtype=DataType.INT64, is_primary=True, auto_id=False),
-                FieldSchema(name="row_id", dtype=DataType.INT64),
-                FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=dim),
-            ]
-            schema = CollectionSchema(fields, description="virtual closet vectors")
-            self.col = Collection(self.collection_name, schema)
-            self.col.create_index("vector", {"index_type": "IVF_FLAT", "metric_type": "COSINE", "params": {"nlist": 1024}})
-        else:
-            self.col = Collection(self.collection_name)
-    def add(self, vectors, ids):
-        self.col.insert([ids, ids, vectors.tolist()])
-        self.col.flush()
-    def search(self, query, top_k):
-        self.col.load()
-        res = self.col.search(
-            data=query.tolist(),
-            anns_field="vector",
-            param={"metric_type": "COSINE", "params": {"nprobe": 16}},
-            limit=top_k,
-            output_fields=["row_id"],
-        )
-        scores, ids = [], []
-        for hits in res:
-            if len(hits) > 0:
-                scores.append(float(hits[0].distance))
-                ids.append(int(hits[0].id))
-        if not scores:
-            scores, ids = [0.0], [-1]
-        return scores, ids
-    def dim(self):
-        return self.dim_
 
 class ClosetDB:
     def __init__(self, user_id: str, root: str = "data"):
-        self.user_id = (user_id or "default").strip().replace("/", "_")
+        self.user_id = (user_id or "default").strip().replace("/", "_").replace("\\", "_")
         self.root = Path(root) / self.user_id
         self.root.mkdir(parents=True, exist_ok=True)
         self.meta_path = self.root / "closet.json"
-        self.index_path = self.root / "index.faiss"
         self.items: List[Dict[str, Any]] = []
-        backend_choice = os.getenv("VECTOR_BACKEND", "faiss").lower()
-        if backend_choice == "qdrant":
-            try:
-                self.backend = QdrantBackend(dim=512, user_id=self.user_id)
-            except Exception:
-                self.backend = None
-        elif backend_choice == "milvus":
-            try:
-                self.backend = MilvusBackend(dim=512, user_id=self.user_id)
-            except Exception:
-                self.backend = None
-        else:
-            self.backend = FaissBackend(dim=512, index_path=self.index_path if faiss is not None else None)
         self._load()
 
     def _load(self):
         if self.meta_path.exists():
-            self.items = json.loads(self.meta_path.read_text())
+            try:
+                self.items = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                self.items = []
         else:
             self.items = []
 
+        # Normalize legacy labels so category filters and outfit matching agree.
+        changed = False
+        for item in self.items:
+            old = item.get("category", "")
+            new = normalize_category(old)
+            if old != new:
+                item["category"] = new
+                changed = True
+            if "color_names" not in item:
+                item["color_names"] = [
+                    hex_to_color_name(c) for c in item.get("colors", [])
+                ]
+                changed = True
+        if changed:
+            self._save_meta()
+
     def _save_meta(self):
-        self.meta_path.write_text(json.dumps(self.items, indent=2))
+        self.meta_path.write_text(
+            json.dumps(self.items, indent=2), encoding="utf-8"
+        )
 
     def add_item(self, pil_img: Image.Image, original_name: str) -> Dict[str, Any]:
-        safe_name = (original_name or "item.jpg").replace("/", "_")
-        img_id = len(self.items)
+        safe_name = Path(original_name or "item.jpg").name.replace(" ", "_")
+        img_id = max([int(x.get("id", -1)) for x in self.items] + [-1]) + 1
         filename = f"{img_id:05d}_{safe_name}"
         img_path = self.root / filename
+
+        pil_img = pil_img.convert("RGB")
         pil_img.save(img_path)
         colors = dominant_colors(pil_img, k=3)
         caption = image_to_caption(pil_img)
         category = classify_category(pil_img)
-        vec = embed_image(pil_img)[0].tolist()
-        if self.backend is not None:
-            try:
-                self.backend.add(np.array([vec], dtype="float32"), [img_id])
-                if isinstance(self.backend, FaissBackend):
-                    self.backend.save(self.index_path)
-            except Exception:
-                pass
+        vector = embed_image(pil_img)[0].tolist()
+
         row = {
             "id": img_id,
             "path": str(img_path),
@@ -464,156 +459,112 @@ class ClosetDB:
             "colors": colors,
             "color_names": [hex_to_color_name(c) for c in colors],
             "category": category,
-            "vec": vec,
+            "vec": vector
         }
         self.items.append(row)
         self._save_meta()
         return row
 
-    def search_text(self, query: str, top_k: int = 6) -> List[Dict[str, Any]]:
-        if len(self.items) == 0:
-            return []
-        q = embed_text(query)
-        if self.backend is not None:
-            try:
-                scores, ids = self.backend.search(q, min(top_k, max(1, len(self.items))))
-                hits = []
-                for idx in ids:
-                    if idx == -1:
-                        continue
-                    if 0 <= idx < len(self.items):
-                        hits.append(self.items[idx])
-                return hits
-            except Exception:
-                pass
-        return []
-
     def all_items(self) -> List[Dict[str, Any]]:
         return list(self.items)
 
+    def search_text(self, query: str, top_k: int = 6) -> List[Dict[str, Any]]:
+        if not self.items or not query.strip():
+            return []
+        query_vector = embed_text(query)[0]
+        scored = []
+        for item in self.items:
+            vector = item.get("vec")
+            if vector is None:
+                continue
+            score = float(np.dot(query_vector, np.asarray(vector, dtype="float32")))
+            scored.append((score, item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:top_k]]
+
     def cluster_items(self, k: int = 3) -> Dict[str, Any]:
         if KMeans is None or len(self.items) < k:
-            return {"clusters": [], "note": "Not enough items or sklearn missing."}
-        X = np.array([it["vec"] for it in self.items], dtype="float32")
-        km = KMeans(n_clusters=k, random_state=0, n_init=10)
-        labels = km.fit_predict(X)
+            return {"clusters": [], "note": "Not enough items or sklearn is missing."}
+        usable = [x for x in self.items if x.get("vec")]
+        if len(usable) < k:
+            return {"clusters": [], "note": "Not enough embedded items for clustering."}
+        matrix = np.asarray([x["vec"] for x in usable], dtype="float32")
+        model = KMeans(n_clusters=k, random_state=0, n_init=10)
+        labels = model.fit_predict(matrix)
         clusters = []
-        for c in range(k):
-            idxs = np.where(labels == c)[0].tolist()
-            items = [self.items[i] for i in idxs]
+        for cluster_id in range(k):
+            members = [
+                usable[i] for i, label in enumerate(labels)
+                if label == cluster_id
+            ]
             clusters.append({
-                "cluster": int(c),
-                "count": len(items),
-                "items": [{"filename": it["filename"], "category": it["category"], "colors": it["colors"]} for it in items]
+                "cluster": cluster_id,
+                "count": len(members),
+                "items": [{
+                    "filename": x["filename"],
+                    "category": x["category"],
+                    "colors": x.get("colors", [])
+                } for x in members]
             })
         return {"clusters": clusters, "note": ""}
 
-SYSTEM_STYLE = """You are a seasoned personal stylist and wardrobe planner.
-You must produce practical, cohesive outfits from the user's existing closet.
-Be explicit about which pieces you're using (reference filename), why they work together (colors, silhouette, occasion), and what gaps to fill.
-Keep suggestions concise and structured.
-"""
-
-def call_llm(prompt: str) -> str:
-    model_id = os.getenv("LLM_MODEL_ID", "").strip()
-    token = os.getenv("HF_TOKEN", "").strip()
-    if model_id and token:
-        try:
-            client = InferenceClient(model=model_id, token=token)
-            resp = client.text_generation(
-                prompt,
-                max_new_tokens=600,
-                temperature=0.6,
-                do_sample=True,
-                repetition_penalty=1.05,
-            )
-            return resp
-        except Exception:
-            pass
-    flan = get_flan()
-    out = flan(prompt, max_new_tokens=400)
-    return out[0]["generated_text"]
-
-def build_stylist_prompt(event_desc: str, weather: str, style_level: str, pref_colors: str,
-                         closet_items: List[Dict[str, Any]], retrieved: List[Dict[str, Any]]) -> str:
-    closet_summary = []
-    for it in closet_items[:40]:
-        closet_summary.append(f"- {it['filename']}: {it['caption']} | {it['category']} | colors={','.join(it['colors'])}")
-    retrieved_summary = []
-    for it in retrieved[:8]:
-        retrieved_summary.append(f"- {it['filename']}: {it['caption']} | {it['category']} | colors={','.join(it['colors'])}")
-    instructions = f"""
-{SYSTEM_STYLE}
-
-User context:
-- Occasion/Event: {event_desc}
-- Weather: {weather}
-- Dress code / style level: {style_level}
-- Preferred colors: {pref_colors}
-
-Closet (subset):
-{os.linesep.join(closet_summary) if closet_summary else "(closet empty)"} 
-
-Relevant pieces (retrieval):
-{os.linesep.join(retrieved_summary) if retrieved_summary else "(none)"} 
-
-Task:
-1) Propose 2–3 complete outfits using only items from the closet. Reference items by filename.
-2) For each outfit, explain briefly why it works (color harmony, silhouette, season).
-3) Identify 3 concrete gaps (missing items to buy) with color/material suggestions.
-4) Keep the answer concise and structured with headings and bullet points.
-"""
-    return instructions.strip()
 
 def ensure_db(user_id: str) -> ClosetDB:
     return ClosetDB(user_id=user_id, root="data")
 
-def ui_upload(user_id: str, upload_files: List[str]):
+
+def ui_upload(user_id: str, upload_files):
     if not user_id:
         return "Please enter a user name/ID first.", []
     if not upload_files:
         return "No images uploaded.", []
     db = ensure_db(user_id)
-    cards = []
-    for f in upload_files:
+    cards, errors = [], []
+    for file in upload_files:
         try:
-            pil = Image.open(f).convert("RGB")
-        except Exception:
-            continue
-        row = db.add_item(pil, os.path.basename(f))
-        names = ", ".join(get_item_color_names(row))
-        caption = (
-            f"{row['filename']}\n"
-            f"Description: {row['caption']}\n"
-            f"Category: {row['category']}\n"
-            f"Detected colors: {names}\n"
-            f"Color codes: {', '.join(row['colors'])}"
-        )
-        cards.append((row["path"], caption))
-    msg = f"Added {len(cards)} item(s) to closet '{user_id}'."
-    return msg, cards
+            file_path = getattr(file, "name", file)
+            with Image.open(file_path) as image_file:
+                pil_img = image_file.convert("RGB")
+            row = db.add_item(pil_img, os.path.basename(str(file_path)))
+            names = ", ".join(get_item_color_names(row))
+            caption = (
+                f"{row['filename']}\nDescription: {row['caption']}\n"
+                f"Category: {row['category']}\nDetected colors: {names}\n"
+                f"Color codes: {', '.join(row['colors'])}"
+            )
+            cards.append((row["path"], caption))
+        except Exception as exc:
+            errors.append(f"{getattr(file, 'name', str(file))}: {exc}")
+
+    message = f"Added {len(cards)} item(s) to closet '{user_id}'."
+    if errors:
+        message += "\n\nSome files could not be processed:\n" + "\n".join(errors[:5])
+    return message, cards
 
 
 def ui_browse(user_id: str, filter_cat: str, text_query: str):
     if not user_id:
         return []
     db = ensure_db(user_id)
-    items = db.all_items()
-    if text_query:
-        items = db.search_text(text_query, top_k=24)
-    if filter_cat and filter_cat != "all":
-        items = [it for it in items if it["category"] == filter_cat]
+    items = db.search_text(text_query, top_k=24) if text_query else db.all_items()
+    if filter_cat and filter_cat.lower() != "all":
+        wanted = normalize_category(filter_cat)
+        items = [
+            item for item in items
+            if normalize_category(item.get("category")) == wanted
+        ]
     cards = []
-    for it in items:
-        names = ", ".join(get_item_color_names(it))
+    for item in items:
+        names = ", ".join(get_item_color_names(item))
         caption = (
-            f"{it['filename']}\n"
-            f"Description: {it['caption']}\n"
-            f"Category: {it['category']}\n"
+            f"{item.get('filename', '')}\n"
+            f"Description: {item.get('caption', '')}\n"
+            f"Category: {normalize_category(item.get('category'))}\n"
             f"Detected colors: {names}\n"
-            f"Color codes: {', '.join(it.get('colors', []))}"
+            f"Color codes: {', '.join(item.get('colors', []))}"
         )
-        cards.append((it["path"], caption))
+        if item.get("path") and Path(item["path"]).exists():
+            cards.append((item["path"], caption))
     return cards
 
 
@@ -623,358 +574,39 @@ def ui_stylist(user_id: str, event_desc: str, weather: str, style_level: str,
         return "Please enter a user name/ID first.", []
     db = ensure_db(user_id)
     closet = db.all_items()
-    if len(closet) == 0:
+    if not closet:
         return "Your closet is empty. Upload items first.", []
 
+    occasion = " · ".join(
+        x for x in [event_desc or "Everyday", weather or "Any weather",
+                    style_level or "Any style"] if x
+    )
     cards, answer = make_three_outfits(
-        closet,
-        occasion=f"{event_desc or 'Everyday'} · {weather or 'Any weather'} · {style_level or 'Any style'}",
-        preferred_colors=pref_colors or "",
+        closet, occasion=occasion, preferred_colors=pref_colors or ""
     )
     return answer, cards
+
 
 def ui_insights(user_id: str, k: int):
     if not user_id:
         return "Please enter a user name/ID first."
-    db = ensure_db(user_id)
-    res = db.cluster_items(k=k)
-    if res.get("note"):
-        return res["note"]
-    lines = ["### Closet Clusters"]
-    for cl in res["clusters"]:
-        lines.append(f"Cluster {cl['cluster']} — {cl['count']} items")
-        for it in cl["items"][:10]:
-            lines.append(f"- {it['filename']} | {it['category']} | {', '.join(it['colors'])}")
+    result = ensure_db(user_id).cluster_items(k=int(k))
+    if result.get("note"):
+        return result["note"]
+    lines = ["### Wardrobe Clusters"]
+    for cluster in result["clusters"]:
+        lines.append(f"Cluster {cluster['cluster']} — {cluster['count']} items")
+        for item in cluster["items"][:10]:
+            lines.append(
+                f"- {item['filename']} | {item['category']} | "
+                f"{', '.join(item['colors'])}"
+            )
         lines.append("")
     return "\n".join(lines)
+
 
 def check_pin(pin_input: str) -> bool:
     required = os.getenv("PIN_CODE", "").strip()
     if not required:
         return True
     return (pin_input or "").strip() == required
-
-CUSTOM_CSS = """
-:root {
-    --vw-ink: #292820;
-    --vw-muted: #77766d;
-    --vw-cream: #f6f5f0;
-    --vw-card: #ffffff;
-    --vw-line: #e8e6dd;
-    --vw-olive: #59634d;
-    --vw-olive-dark: #414a38;
-}
-.gradio-container {
-    background: var(--vw-cream) !important;
-    color: var(--vw-ink) !important;
-    max-width: 1440px !important;
-}
-.gradio-container .main {
-    background: transparent !important;
-}
-#vw-header {
-    background: linear-gradient(120deg, #e9e9df 0%, #f4eee5 58%, #e6ebe3 100%);
-    border: 1px solid #e2e1d7;
-    border-radius: 24px;
-    padding: 30px 34px;
-    margin: 8px 0 22px 0;
-}
-#vw-header .eyebrow {
-    color: #59634d;
-    text-transform: uppercase;
-    letter-spacing: .16em;
-    font-size: 11px;
-    font-weight: 700;
-    margin-bottom: 10px;
-}
-#vw-header h1 {
-    color: #292820;
-    font-size: clamp(30px, 4vw, 46px);
-    line-height: 1.08;
-    margin: 0 0 10px 0;
-    font-weight: 700;
-}
-#vw-header p {
-    color: #68685f;
-    font-size: 15px;
-    margin: 0;
-    max-width: 720px;
-}
-.vw-panel {
-    background: #fff;
-    border: 1px solid var(--vw-line);
-    border-radius: 18px;
-    padding: 18px;
-}
-.vw-section-title {
-    color: var(--vw-ink);
-    font-weight: 650;
-}
-.gradio-container .tabs {
-    border-bottom: 1px solid var(--vw-line);
-    gap: 8px;
-}
-.gradio-container button[role="tab"] {
-    border-radius: 12px 12px 0 0 !important;
-    padding: 12px 18px !important;
-    color: #66675e !important;
-    font-weight: 600 !important;
-}
-.gradio-container button[role="tab"][aria-selected="true"] {
-    color: var(--vw-olive-dark) !important;
-    border-bottom: 3px solid var(--vw-olive) !important;
-    background: #eeefe8 !important;
-}
-.gradio-container .primary {
-    background: var(--vw-olive) !important;
-    border: 1px solid var(--vw-olive) !important;
-    color: white !important;
-    border-radius: 12px !important;
-    font-weight: 650 !important;
-    min-height: 44px;
-}
-.gradio-container .primary:hover {
-    background: var(--vw-olive-dark) !important;
-}
-.gradio-container .secondary {
-    border-radius: 12px !important;
-    min-height: 42px;
-}
-.gradio-container input, .gradio-container textarea,
-.gradio-container .wrap, .gradio-container select {
-    border-radius: 10px !important;
-}
-.gradio-container .block {
-    border-color: var(--vw-line) !important;
-}
-.gradio-container .gallery {
-    border-radius: 14px !important;
-}
-#vw-auth {
-    background: #fff;
-    border: 1px solid var(--vw-line);
-    border-radius: 16px;
-    padding: 14px 16px;
-    margin-bottom: 18px;
-}
-#vw-footer {
-    color: #85847b;
-    text-align: center;
-    font-size: 12px;
-    padding: 20px 8px 8px;
-}
-"""
-
-if __name__ == "__main__":
-    with gr.Blocks(
-        title="Virtual Wardrobe | AI Personal Stylist",
-        theme=gr.themes.Soft(
-            primary_hue="green",
-            secondary_hue="stone",
-            neutral_hue="slate",
-            radius_size="lg",
-            spacing_size="md",
-        ),
-        css=CUSTOM_CSS,
-    ) as demo:
-        gr.HTML("""
-        <div id="vw-header">
-            <div class="eyebrow">Your personal fashion space</div>
-            <h1>Virtual Wardrobe</h1>
-            <p>Build your digital closet, discover fresh outfit combinations,
-            and make getting dressed a little easier with your AI stylist.</p>
-        </div>
-        """)
-
-        with gr.Group(elem_id="vw-auth"):
-            gr.Markdown("### Welcome back")
-            gr.Markdown("Enter your wardrobe ID and unlock your personal closet.")
-            with gr.Row(equal_height=True):
-                user_id = gr.Textbox(
-                    label="Wardrobe ID",
-                    value="demo",
-                    placeholder="Enter your user ID",
-                    scale=2,
-                )
-                pin = gr.Textbox(
-                    label="PIN (optional)",
-                    type="password",
-                    placeholder="Enter PIN if enabled",
-                    scale=2,
-                )
-                auth_ok = gr.Checkbox(
-                    label="Unlocked",
-                    value=False,
-                    interactive=False,
-                    scale=1,
-                )
-                auth_btn = gr.Button("Unlock wardrobe", variant="primary", scale=1)
-
-        def do_auth(pin_val):
-            return check_pin(pin_val)
-
-        auth_btn.click(do_auth, inputs=[pin], outputs=[auth_ok])
-
-        with gr.Tabs():
-            with gr.Tab("＋  Add clothes"):
-                gr.Markdown("## Add to your wardrobe")
-                gr.Markdown(
-                    "Upload clear photos of your clothing. The AI will analyze each "
-                    "item and save it to your digital closet."
-                )
-                with gr.Row():
-                    with gr.Column(scale=3):
-                        upload = gr.File(
-                            label="Choose clothing photos",
-                            file_types=["image"],
-                            file_count="multiple",
-                        )
-                        add_btn = gr.Button("Analyze & save items", variant="primary")
-                    with gr.Column(scale=2):
-                        gr.Markdown(
-                            """
-                            **For the best results**
-                            - Use one clothing item per photo.
-                            - Choose clear, well-lit images.
-                            - Keep the item fully visible.
-                            - Upload different categories for more outfit choices.
-                            """
-                        )
-                add_status = gr.Markdown()
-                gr.Markdown("### Recently added")
-                gallery_add = gr.Gallery(
-                    label="New wardrobe items",
-                    columns=4,
-                    height=390,
-                    show_download_button=False,
-                )
-                add_btn.click(
-                    fn=lambda ok, u, f: (
-                        ("Authentication required. Please unlock your wardrobe.", [])
-                        if not ok else ui_upload(u, f)
-                    ),
-                    inputs=[auth_ok, user_id, upload],
-                    outputs=[add_status, gallery_add],
-                )
-
-            with gr.Tab("▦  My wardrobe"):
-                gr.Markdown("## Your clothing collection")
-                gr.Markdown("Browse everything you've saved or narrow your collection by category.")
-                with gr.Row():
-                    cat = gr.Dropdown(
-                        choices=["all"] + CATEGORIES,
-                        value="all",
-                        label="Clothing category",
-                        scale=1,
-                    )
-                    query = gr.Textbox(
-                        label="Search your closet",
-                        placeholder="Try: cream sweater, blue jeans, black shoes",
-                        scale=2,
-                    )
-                    browse_btn = gr.Button("Show my clothes", variant="primary", scale=1)
-                gallery_browse = gr.Gallery(
-                    label="Wardrobe items",
-                    columns=4,
-                    height=560,
-                    show_download_button=False,
-                )
-                browse_btn.click(
-                    fn=lambda ok, u, c, q: (
-                        [] if not ok else ui_browse(u, c, q)
-                    ),
-                    inputs=[auth_ok, user_id, cat, query],
-                    outputs=gallery_browse,
-                )
-
-            with gr.Tab("✧  AI stylist"):
-                gr.Markdown("## Let your AI stylist create an outfit")
-                gr.Markdown(
-                    "Tell us where you're going and what the weather is like. Your stylist will create exactly three combinations, each using three pictures from your saved wardrobe."
-                )
-                with gr.Row():
-                    with gr.Column(scale=3):
-                        event_desc = gr.Textbox(
-                            label="What's the occasion?",
-                            placeholder="e.g. university day, dinner with friends, interview",
-                        )
-                        with gr.Row():
-                            weather = gr.Dropdown(
-                                choices=["hot", "mild", "cool", "cold", "rainy"],
-                                value="mild",
-                                label="Weather",
-                            )
-                            style_level = gr.Dropdown(
-                                choices=["casual", "smart casual", "business", "formal"],
-                                value="smart casual",
-                                label="Dress code",
-                            )
-                        pref_colors = gr.Textbox(
-                            label="Colors you like",
-                            placeholder="e.g. black, beige, navy blue",
-                        )
-                        with gr.Accordion("Advanced search (optional)", open=False):
-                            retrieval_query = gr.Textbox(
-                                label="Search override",
-                                placeholder="Leave blank to use your occasion and preferences",
-                            )
-                        go_btn = gr.Button("✧  Generate 3 outfits", variant="primary")
-                    with gr.Column(scale=2):
-                        gr.Markdown(
-                            """
-                            ### A little styling inspiration
-                            **Casual day** — comfortable pieces with easy color combinations.
-
-                            **Smart casual** — polished, relaxed looks for everyday plans.
-
-                            **Formal event** — coordinated pieces with a more refined feel.
-                            """
-                        )
-                out_md = gr.Markdown()
-                gr.Markdown("### Your 3 outfits · 3 pictures each")
-                related = gr.Gallery(
-                    label="Relevant wardrobe items",
-                    columns=4,
-                    height=390,
-                    show_download_button=False,
-                )
-                go_btn.click(
-                    fn=lambda ok, u, a, b, c, d, e: (
-                        ("Authentication required. Please unlock your wardrobe.", [])
-                        if not ok else ui_stylist(u, a, b, c, d, e)
-                    ),
-                    inputs=[
-                        auth_ok, user_id, event_desc, weather, style_level,
-                        pref_colors, retrieval_query
-                    ],
-                    outputs=[out_md, related],
-                )
-
-            with gr.Tab("▤  Wardrobe insights"):
-                gr.Markdown("## Understand your wardrobe")
-                gr.Markdown(
-                    "Explore groups of similar clothing items. Add more items to "
-                    "your closet for more useful insights."
-                )
-                with gr.Row():
-                    k_clusters = gr.Slider(
-                        2, 6, value=3, step=1, label="Number of clothing groups"
-                    )
-                    insights_btn = gr.Button("Analyze my wardrobe", variant="primary")
-                insights_md = gr.Markdown()
-                insights_btn.click(
-                    fn=lambda ok, u, k: (
-                        "Authentication required. Please unlock your wardrobe."
-                        if not ok else ui_insights(u, int(k))
-                    ),
-                    inputs=[auth_ok, user_id, k_clusters],
-                    outputs=insights_md,
-                )
-
-        gr.HTML("""
-        <div id="vw-footer">
-            VIRTUAL WARDROBE · Your closet, thoughtfully organized.
-        </div>
-        """)
-
-    demo.launch()
