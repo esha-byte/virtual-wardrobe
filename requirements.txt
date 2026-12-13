@@ -1,0 +1,15 @@
+gradio>=4.44.0
+torch
+torchvision
+transformers>=4.41.0
+huggingface_hub>=0.24.0
+faiss-cpu
+pillow
+numpy
+accelerate
+safetensors
+sentencepiece
+qdrant-client
+pymilvus
+scikit-learn
+pytest
