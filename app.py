@@ -265,7 +265,16 @@ def embed_image(pil_img: Image.Image) -> np.ndarray:
     inputs = clip_processor(images=pil_img, return_tensors="pt").to(DEVICE)
     with torch.no_grad():
         img_feat = clip_model.get_image_features(**inputs)
-        img_feat = img_feat / img_feat.norm(p=2, dim=-1, keepdim=True)
+        # Newer Transformers versions may return a model-output object
+        # instead of a tensor. Prefer the pooled embedding when available.
+        if not torch.is_tensor(img_feat):
+            if getattr(img_feat, "pooler_output", None) is not None:
+                img_feat = img_feat.pooler_output
+            elif getattr(img_feat, "last_hidden_state", None) is not None:
+                img_feat = img_feat.last_hidden_state[:, 0, :]
+            else:
+                raise TypeError("CLIP image encoder did not return a usable feature tensor")
+        img_feat = img_feat / img_feat.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
     return img_feat.detach().cpu().numpy().astype("float32")
 
 def embed_text(texts: Union[str, List[str]]) -> np.ndarray:
@@ -275,7 +284,15 @@ def embed_text(texts: Union[str, List[str]]) -> np.ndarray:
     inputs = clip_processor(text=texts, return_tensors="pt", padding=True).to(DEVICE)
     with torch.no_grad():
         txt_feat = clip_model.get_text_features(**inputs)
-        txt_feat = txt_feat / txt_feat.norm(p=2, dim=-1, keepdim=True)
+        # Handle both tensor and ModelOutput return types across Transformers versions.
+        if not torch.is_tensor(txt_feat):
+            if getattr(txt_feat, "pooler_output", None) is not None:
+                txt_feat = txt_feat.pooler_output
+            elif getattr(txt_feat, "last_hidden_state", None) is not None:
+                txt_feat = txt_feat.last_hidden_state[:, 0, :]
+            else:
+                raise TypeError("CLIP text encoder did not return a usable feature tensor")
+        txt_feat = txt_feat / txt_feat.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12)
     return txt_feat.detach().cpu().numpy().astype("float32")
 
 def classify_category(pil_img: Image.Image) -> str:
