@@ -1,6 +1,8 @@
 import os
 import json
 from pathlib import Path
+from io import BytesIO
+from uuid import uuid4
 from typing import List, Dict, Any, Union
 
 import numpy as np
@@ -298,77 +300,118 @@ def make_three_outfits(items: List[Dict[str, Any]], occasion: str, preferred_col
     return cards, "\n".join(lines)
 
 
+SUPABASE_BUCKET = "wardrobe-images"
+
+
+def get_supabase_client():
+    """Read Supabase credentials from Streamlit secrets or environment variables."""
+    try:
+        import streamlit as st
+        url = st.secrets.get("SUPABASE_URL", "")
+        key = st.secrets.get("SUPABASE_KEY", "") or st.secrets.get("SUPABASE_ANON_KEY", "")
+    except Exception:
+        url = os.getenv("SUPABASE_URL", "")
+        key = os.getenv("SUPABASE_KEY", "") or os.getenv("SUPABASE_ANON_KEY", "")
+    if not url or not key:
+        raise RuntimeError("Supabase credentials are missing. Add SUPABASE_URL and SUPABASE_KEY to Streamlit Secrets.")
+    try:
+        from supabase import create_client
+    except ImportError as exc:
+        raise RuntimeError("The supabase package is missing. Add 'supabase' to requirements.txt and redeploy.") from exc
+    return create_client(url, key)
+
+
 class ClosetDB:
+    """Supabase-backed wardrobe metadata and image storage."""
     def __init__(self, user_id: str, root: str = "data"):
         self.user_id = (user_id or "default").strip().replace("/", "_").replace("\\", "_")
-        self.root = Path(root) / self.user_id
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.meta_path = self.root / "closet.json"
+        if not self.user_id:
+            raise ValueError("Please enter a Wardrobe ID.")
+        self.client = get_supabase_client()
         self.items: List[Dict[str, Any]] = []
         self._load()
 
-    def _load(self):
-        if self.meta_path.exists():
-            try: self.items = json.loads(self.meta_path.read_text(encoding="utf-8"))
-            except Exception: self.items = []
-        else: self.items = []
-        changed = False
-        for item in self.items:
-            old = item.get("category", "")
-            new = normalize_category(old)
-            if old != new:
-                item["category"] = new
-                changed = True
-            if "color_names" not in item:
-                item["color_names"] = [hex_to_color_name(c) for c in item.get("colors", [])]
-                changed = True
-        if changed: self._save_meta()
+    def _public_url(self, storage_path: str) -> str:
+        result = self.client.storage.from_(SUPABASE_BUCKET).get_public_url(storage_path)
+        if isinstance(result, dict):
+            return result.get("data", {}).get("publicUrl") or result.get("publicUrl", "")
+        return str(result)
 
-    def _save_meta(self):
-        self.meta_path.write_text(json.dumps(self.items, indent=2), encoding="utf-8")
+    def _load(self):
+        response = (self.client.table("wardrobe_items").select("*")
+                    .eq("wardrobe_id", self.user_id).execute())
+        self.items = []
+        for record in (response.data or []):
+            item = dict(record)
+            item["category"] = normalize_category(item.get("category", ""))
+            item["color_names"] = item.get("color_names") or [
+                hex_to_color_name(c) for c in (item.get("colors") or [])
+            ]
+            item["path"] = self._public_url(item.get("storage_path", "")) if item.get("storage_path") else ""
+            self.items.append(item)
 
     def update_category(self, item_id: int, category: str) -> bool:
         category = normalize_category(category)
         if category not in CATEGORIES:
             raise ValueError("Invalid clothing category.")
-        for item in self.items:
-            if int(item.get("id", -1)) == int(item_id):
-                item["category"] = category
-                self._save_meta()
-                return True
-        return False
+        response = (self.client.table("wardrobe_items")
+                    .update({"category": category})
+                    .eq("id", int(item_id)).eq("wardrobe_id", self.user_id).execute())
+        self._load()
+        return bool(response.data)
 
     def add_item(self, pil_img: Image.Image, original_name: str) -> Dict[str, Any]:
-        safe_name = Path(original_name or "item.jpg").name.replace(" ", "_")
-        img_id = max([int(x.get("id", -1)) for x in self.items] + [-1]) + 1
-        filename = f"{img_id:05d}_{safe_name}"
-        img_path = self.root / filename
         pil_img = pil_img.convert("RGB")
-        pil_img.save(img_path)
+        safe_name = Path(original_name or "item.jpg").name.replace(" ", "_")
+        filename = f"{uuid4().hex[:10]}_{safe_name}"
+        storage_path = f"{self.user_id}/{filename.rsplit('.', 1)[0]}.jpg"
+
+        # Run the existing AI analysis before saving the record.
         colors = dominant_colors(pil_img, k=3)
         caption = image_to_caption(pil_img)
-        category = classify_category(pil_img)
+        category = normalize_category(classify_category(pil_img))
         vector = embed_image(pil_img)[0].tolist()
-        row = {
-            "id": img_id, "path": str(img_path), "filename": filename,
-            "caption": caption, "colors": colors,
+
+        image_buffer = BytesIO()
+        pil_img.save(image_buffer, format="JPEG", quality=90)
+        image_bytes = image_buffer.getvalue()
+        self.client.storage.from_(SUPABASE_BUCKET).upload(
+            storage_path, image_bytes,
+            {"content-type": "image/jpeg", "upsert": "true"}
+        )
+
+        payload = {
+            "wardrobe_id": self.user_id,
+            "filename": filename,
+            "storage_path": storage_path,
+            "caption": caption,
+            "category": category,
+            "colors": colors,
             "color_names": [hex_to_color_name(c) for c in colors],
-            "category": category, "vec": vector
+            "vec": vector,
         }
+        response = self.client.table("wardrobe_items").insert(payload).execute()
+        if not response.data:
+            raise RuntimeError("Image uploaded, but Supabase did not return the saved wardrobe record.")
+        row = dict(response.data[0])
+        row["path"] = self._public_url(storage_path)
+        row["category"] = normalize_category(row.get("category", category))
+        row["color_names"] = row.get("color_names") or payload["color_names"]
         self.items.append(row)
-        self._save_meta()
         return row
 
     def all_items(self) -> List[Dict[str, Any]]:
         return list(self.items)
 
     def search_text(self, query: str, top_k: int = 6) -> List[Dict[str, Any]]:
-        if not self.items or not query.strip(): return []
+        if not self.items or not query.strip():
+            return []
         query_vector = embed_text(query)[0]
         scored = []
         for item in self.items:
             vector = item.get("vec")
-            if vector is None: continue
+            if vector is None:
+                continue
             score = float(np.dot(query_vector, np.asarray(vector, dtype="float32")))
             scored.append((score, item))
         scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -377,10 +420,10 @@ class ClosetDB:
     def cluster_items(self, k: int = 3) -> Dict[str, Any]:
         if KMeans is None or len(self.items) < k:
             return {"clusters": [], "note": "Not enough items or sklearn is missing."}
-        usable = [x for x in self.items if x.get("vec")]
+        usable = [item for item in self.items if item.get("vec")]
         if len(usable) < k:
             return {"clusters": [], "note": "Not enough embedded items for clustering."}
-        matrix = np.asarray([x["vec"] for x in usable], dtype="float32")
+        matrix = np.asarray([item["vec"] for item in usable], dtype="float32")
         model = KMeans(n_clusters=k, random_state=0, n_init=10)
         labels = model.fit_predict(matrix)
         clusters = []
@@ -391,7 +434,6 @@ class ClosetDB:
                 for x in members
             ]})
         return {"clusters": clusters, "note": ""}
-
 
 def ensure_db(user_id: str) -> ClosetDB:
     return ClosetDB(user_id=user_id, root="data")
@@ -432,7 +474,7 @@ def ui_browse(user_id: str, filter_cat: str, text_query: str):
     for item in items:
         names = ", ".join(get_item_color_names(item))
         caption = f"{item.get('filename', '')}\nDescription: {item.get('caption', '')}\nCategory: {normalize_category(item.get('category'))}\nDetected colors: {names}\nColor codes: {', '.join(item.get('colors', []))}"
-        if item.get("path") and Path(item["path"]).exists(): cards.append((item["path"], caption))
+        if item.get("path"): cards.append((item["path"], caption))
     return cards
 
 
